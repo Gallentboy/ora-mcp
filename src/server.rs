@@ -294,36 +294,92 @@ impl OraMcp {
         Ok(query_result_json(&result))
     }
 
-    /// Execute a write statement: DDL (CREATE/ALTER/DROP), DML (INSERT/UPDATE/DELETE/MERGE)
-    /// or an anonymous PLSQL block (BEGIN...END;). Successful DML and PLSQL blocks are
-    /// committed automatically. For stored program units (procedure/function/package/
-    /// trigger/view) compiler errors from USER_ERRORS are reported. DBMS_OUTPUT is not
-    /// captured.
-    #[tool(description = "Execute DDL, DML, or an anonymous PLSQL block against the connected database (auto-committed on success; compiler errors reported). Read-only queries must use `query`.")]
+    /// Execute DDL, DML, or anonymous PLSQL block(s) against the connected database (auto-committed on success; compiler errors reported).
+    /// Automatically handles single or multiple statements (separated by `;` or `/`),
+    /// strips trailing semicolons to prevent ORA-00911, and executes all statements reliably.
+    #[tool(description = "Execute DDL, DML, or anonymous PLSQL block(s) against the connected database (auto-committed on success; compiler errors reported). Seamlessly supports single or multiple statements with/without semicolons. Read-only queries must use `query`.")]
     async fn execute_sql(
         &self,
         Parameters(args): Parameters<ExecuteSqlArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let stmts = crate::sql_splitter::split_oracle_script(&args.sql);
+        if stmts.is_empty() {
+            return Err(McpError::invalid_params("sql must not be empty", None));
+        }
+
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!(
-            "execute_sql ({}): {}",
+            "execute_sql ({}): {} statement(s): {}",
             session.name(),
+            stmts.len(),
             OneLine(&args.sql, 120)
         );
-        let outcome = session
-            .db()
-            .execute(&args.sql)
-            .await
-            .map_err(DbError::into_mcp)?;
-        Ok(text_result(match outcome {
-            ExecOutcome::DdlOk => json!({ "status": "ok", "kind": "ddl" }),
-            ExecOutcome::RowsAffected { count } => {
-                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": true })
+
+        let mut total_rows_affected = 0u64;
+        let mut dml_count = 0;
+        let mut ddl_count = 0;
+        let mut plsql_count = 0;
+        let mut all_dbms_output: Vec<String> = Vec::new();
+
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let outcome = session
+                .db()
+                .execute(&stmt.sql)
+                .await
+                .map_err(|e| {
+                    if stmts.len() > 1 {
+                        McpError::invalid_params(
+                            format!(
+                                "statement #{} of {} failed: {e}\nSQL: {}",
+                                idx + 1,
+                                stmts.len(),
+                                stmt.sql
+                            ),
+                            None,
+                        )
+                    } else {
+                        e.into_mcp()
+                    }
+                })?;
+
+            match outcome {
+                ExecOutcome::DdlOk => ddl_count += 1,
+                ExecOutcome::RowsAffected { count } => {
+                    dml_count += 1;
+                    total_rows_affected += count;
+                }
+                ExecOutcome::Plsql { dbms_output } => {
+                    plsql_count += 1;
+                    all_dbms_output.extend(dbms_output);
+                }
             }
-            ExecOutcome::Plsql { dbms_output } => {
-                json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": true })
-            }
-        }))
+        }
+
+        if stmts.len() == 1 {
+            let res = if plsql_count > 0 {
+                json!({
+                    "status": "ok",
+                    "kind": "plsql",
+                    "committed": true,
+                    "dbms_output": all_dbms_output,
+                })
+            } else if dml_count > 0 {
+                json!({ "status": "ok", "kind": "dml", "rows_affected": total_rows_affected, "committed": true })
+            } else {
+                json!({ "status": "ok", "kind": "ddl" })
+            };
+            return Ok(text_result(res));
+        }
+
+        Ok(text_result(json!({
+            "status": "ok",
+            "statements_executed": stmts.len(),
+            "ddl_statements": ddl_count,
+            "dml_statements": dml_count,
+            "rows_affected": total_rows_affected,
+            "committed": true,
+            "dbms_output": all_dbms_output,
+        })))
     }
 
     /// Execute an entire SQL script file (equivalent to CLI `@file.sql`).

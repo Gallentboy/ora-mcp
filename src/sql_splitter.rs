@@ -21,8 +21,10 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
     let mut in_block_comment = false;
     let mut in_line_comment = false;
 
-    // 是否当前正在收集一个 PL/SQL 块（必须由独立行的 / 结束）
+    // 是否当前正在收集一个 PL/SQL 块；匿名块（BEGIN/DECLARE）以 END; 自动闭合，
+    // 命名块（CREATE PROCEDURE/FUNCTION/...）以独立行 / 或 EOF 结束
     let mut collecting_plsql = false;
+    let mut plsql_is_anonymous = false;
 
     for line in script.lines() {
         let trimmed_line = line.trim();
@@ -37,6 +39,7 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
                 current.clear();
             }
             collecting_plsql = false;
+            plsql_is_anonymous = false;
             continue;
         }
 
@@ -118,10 +121,25 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
             // 如果当前还没确定是 PL/SQL，检查当前积累的字符是否触发了 PL/SQL 关键字
             if !collecting_plsql && is_plsql_prefix(&current) {
                 collecting_plsql = true;
+                plsql_is_anonymous = first_word_eq(&current, "BEGIN")
+                    || first_word_eq(&current, "DECLARE");
             }
 
             // 遇到分号
             if c == ';' {
+                if collecting_plsql && plsql_is_anonymous && ends_with_bare_end(&current) {
+                    // 匿名块闭合（裸 END;）：整块出栈，后续语句恢复按分号切分
+                    current.push(c);
+                    let stmt = current.trim();
+                    if !stmt.is_empty() {
+                        stmts.push(ScriptStatement { sql: stmt.to_string() });
+                        current.clear();
+                    }
+                    collecting_plsql = false;
+                    plsql_is_anonymous = false;
+                    i += 1;
+                    continue;
+                }
                 if collecting_plsql {
                     // PL/SQL 块内部的分号不切断
                     current.push(c);
@@ -150,6 +168,8 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
         // 再次检查行尾状态是否触发了 PL/SQL
         if !collecting_plsql && is_plsql_prefix(&current) {
             collecting_plsql = true;
+            plsql_is_anonymous = first_word_eq(&current, "BEGIN")
+                || first_word_eq(&current, "DECLARE");
         }
     }
 
@@ -172,7 +192,7 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
 }
 
 /// 剥掉末尾的分号（Oracle 执行普通 SQL / DDL 时末尾带分号会报 ORA-00911）
-fn clean_sql_stmt(sql: &str) -> String {
+pub(crate) fn clean_sql_stmt(sql: &str) -> String {
     let mut s = sql.trim();
     if s.ends_with(';') {
         s = s[..s.len() - 1].trim();
@@ -181,7 +201,25 @@ fn clean_sql_stmt(sql: &str) -> String {
 }
 
 /// 检查缓冲区里的 SQL 前缀是否是 PL/SQL 声明
-fn is_plsql_prefix(sql: &str) -> bool {
+/// 首词等于指定关键字（大小写不敏感）
+fn first_word_eq(sql: &str, kw: &str) -> bool {
+    sql.trim_start()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .find(|s| !s.is_empty())
+        .is_some_and(|w| w.eq_ignore_ascii_case(kw))
+}
+
+/// 累积文本以裸 `END` 关键词收尾（词边界；END IF;/END LOOP; 不算），
+/// 调用点保证随后紧跟的是本次分号
+fn ends_with_bare_end(buf: &str) -> bool {
+    let trimmed = buf.trim_end();
+    match trimmed.rsplit_once(|c: char| c.is_whitespace()) {
+        Some((_, last)) => last.eq_ignore_ascii_case("END"),
+        None => trimmed.eq_ignore_ascii_case("END"),
+    }
+}
+
+pub(crate) fn is_plsql_prefix(sql: &str) -> bool {
     let mut words = sql
         .lines()
         .map(|l| {
@@ -285,4 +323,30 @@ mod tests {
         assert!(stmts[5].sql.starts_with("SELECT * FROM demo_tab"));
         assert!(!stmts[5].sql.ends_with(';'));
     }
+
+    #[test]
+    fn test_single_stmt_trailing_semicolon() {
+        let sql = "CREATE TABLE t1 (id NUMBER);";
+        let stmts = split_oracle_script(sql);
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].sql, "CREATE TABLE t1 (id NUMBER)");
+    }
+
+    #[test]
+    fn test_multiple_ddl_statements() {
+        let sql = "CREATE TABLE t1 (id NUMBER);\nCREATE TABLE t2 (id NUMBER);";
+        let stmts = split_oracle_script(sql);
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0].sql, "CREATE TABLE t1 (id NUMBER)");
+        assert_eq!(stmts[1].sql, "CREATE TABLE t2 (id NUMBER)");
+    }
+
+    #[test]
+    fn test_anonymous_block_no_slash() {
+        let sql = "BEGIN\n  NULL;\nEND;";
+        let stmts = split_oracle_script(sql);
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].sql.trim(), "BEGIN\n  NULL;\nEND;");
+    }
+
 }

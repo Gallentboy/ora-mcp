@@ -72,7 +72,9 @@ fn substitute_placeholders(message: &str, args: &[String]) -> (String, Vec<Strin
     for part in parts {
         match rest.next() {
             Some(arg) => out.push_str(arg),
-            None => out.push_str("string"),
+            // 服务器未回传该位实参（无消息文件服务器对多参错误常只回传部分）：
+            // 显示 <未知> 而非保留字面 "string"，避免拼出半真半假的文案
+            None => out.push_str("<未知>"),
         }
         out.push_str(part);
     }
@@ -309,6 +311,18 @@ mod tests {
             "Message 1 not found; No message file; arguments: [\"AP_FAP\", \"TAP_PK\"]",
         );
         assert!(out.contains("(AP_FAP.TAP_PK)"), "got: {out}");
+    }
+
+    /// 服务器只回传部分实参（11g 无消息文件对多参错误的常见行为）：
+    /// ORA-00932 减法变体只回传 ["-"]（运算符），第二个洞显示 <未知> 而非误导性字面 string。
+    #[test]
+    fn insufficient_arguments_show_placeholder_marker() {
+        let out = server_text(
+            932,
+            "Message 932 not found; No message file; arguments: [\"-\"]",
+        );
+        assert!(out.contains("应为 -，却得到 <未知>"), "got: {out}");
+        assert!(!out.contains("却得到 string"), "got: {out}");
     }
 
     /// 实参多于占位符：填完后剩余实参追加，不丢信息。

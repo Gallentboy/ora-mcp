@@ -220,32 +220,56 @@ impl Db {
     /// **提交阶段**断线不自动重试：提交可能已生效，盲目重发会重复执行；
     /// 此时返回"提交状态未知"错误，让 LLM/用户重新查询确认。
     pub async fn execute(&self, sql: &str) -> Result<ExecOutcome, DbError> {
+        let clean_storage = if crate::sql_splitter::is_plsql_prefix(sql) {
+            sql.trim().to_string()
+        } else {
+            crate::sql_splitter::clean_sql_stmt(sql)
+        };
+        let sql = clean_storage.as_str();
+
         if is_readonly_stmt(sql) {
             return Err(DbError::Sql(
                 "read-only statement: use the `query` tool for SELECT/WITH".into(),
             ));
         }
-        // Ok(Ok(n)) = 语句+提交成功；Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
+        let is_plsql = matches!(first_word(sql).as_str(), "BEGIN" | "DECLARE");
+        // Ok(Ok((affected, dbms_output))) = 语句+提交+输出捕获成功；
+        // Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
         // Err(e) = 语句阶段失败（断线则换连接重试）
         let outcome = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
+                    // PLSQL 块先开 DBMS_OUTPUT 缓冲（幂等；缓冲区是会话级 PGA，
+                    // 必须与后续 GET_LINE 同一连接）
+                    if is_plsql {
+                        let _ = conn
+                            .exec("BEGIN DBMS_OUTPUT.ENABLE(1000000); END;")
+                            .await;
+                    }
                     // query() 当万能入口：列空 = 非查询语句，rows_affected() 有效
                     let mut rs = conn.query(sql).await?;
                     let affected = rs.rows_affected();
                     let _ = rs.close().await;
                     // 驱动默认不自动提交：DML/PLSQL 显式提交，DDL 隐式提交、再 commit 无害
                     match conn.commit().await {
-                        Ok(()) => Ok(Ok(affected)),
+                        Ok(()) => {
+                            // 同一连接上取走 DBMS_OUTPUT 缓冲（破坏性读取）
+                            let dbms_output = if is_plsql {
+                                fetch_dbms_output(&mut conn).await
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(Ok((affected, dbms_output)))
+                        }
                         Err(e) => Ok(Err(e.to_string())),
                     }
                 })
             })
             .await?;
 
-        let affected = match outcome {
-            Ok(n) => n,
+        let (affected, dbms_output) = match outcome {
+            Ok(pair) => pair,
             Err(commit_err) => {
                 return Err(DbError::Sql(format!(
                     "语句已执行，但提交阶段连接中断（{commit_err}）。\
@@ -262,6 +286,9 @@ impl Db {
             }
         }
 
+        if is_plsql {
+            return Ok(ExecOutcome::Plsql { dbms_output });
+        }
         Ok(classify_exec(sql, affected))
     }
 
@@ -434,7 +461,7 @@ impl Db {
                     .iter()
                     .map(|c| ColumnInfo {
                         name: c.name.clone(),
-                        type_name: format!("{:?}", c.data_type),
+                        type_name: c.oracle_type_name().to_string(),
                     })
                     .collect();
 
@@ -773,6 +800,50 @@ fn spawn_heartbeat(pool: Pool<ConnManager>) {
     });
 }
 
+/// 在当前连接上取走 DBMS_OUTPUT 缓冲（GET_LINE 逐条 + OUT 绑定参数）。
+/// status=0 取到一行；status=1 缓冲取尽。捕获失败不阻断语句结果（降级 warn）。
+async fn fetch_dbms_output(conn: &mut ora_async::Conn) -> Vec<String> {
+    use ora_async::conn::routines::Routine;
+    use ora_async::{BindParam, OracleValue, TnsType};
+
+    let mut lines = Vec::new();
+    // 上限防护：异常场景（如巨型缓冲）避免无限循环
+    for _ in 0..10_000 {
+        let params = vec![
+            BindParam::output(TnsType::Varchar, 32767),
+            BindParam::output(TnsType::Number, 22),
+        ];
+        let mut routine = ora_async::conn::routines::exec::ExecRoutine::with_params(
+            "BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;",
+            false,
+            0,
+            params,
+        );
+        let resp = match routine.call(conn).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("DBMS_OUTPUT 捕获失败（不影响语句结果）：{e}");
+                return lines;
+            }
+        };
+        let status = resp.output_values.get(1).cloned().unwrap_or(OracleValue::Null);
+        let done = match status {
+            // status=1（或非 0）= 缓冲取尽
+            OracleValue::Number(n) => !n.is_zero(),
+            OracleValue::Int(i) => i != 0,
+            _ => true,
+        };
+        if done {
+            break;
+        }
+        match resp.output_values.into_iter().next() {
+            Some(OracleValue::Text(line)) => lines.push(line),
+            _ => break,
+        }
+    }
+    lines
+}
+
 /// 传输层断线判定：这类失败换新连接重试是安全的；
 /// 服务器错误（ORA-xxx）/认证错误是确定性失败，不重试。
 fn is_broken_wire(e: &ora_async::Error) -> bool {
@@ -876,5 +947,57 @@ mod tests {
             message: "invalid username/password".into(),
         });
         assert!(matches!(db_error_from(e), DbError::Sql(_)));
+    }
+}
+
+
+#[cfg(test)]
+mod test_dbms_output {
+    use super::*;
+    use ora_async::{BindParam, TnsType, OracleValue};
+    use ora_async::conn::routines::Routine;
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_fetch_dbms_output() {
+        let (db, _) = Db::connect("ap_fap", "ap_fap", "192.168.6.20:1521/yhfofpoc").await.unwrap();
+        let mut conn = db.checkout_raw().await.unwrap();
+
+        // 1. Enable dbms_output and put lines
+        conn.exec("BEGIN DBMS_OUTPUT.ENABLE(100000); DBMS_OUTPUT.PUT_LINE('Hello Line 1'); DBMS_OUTPUT.PUT_LINE('Hello Line 2'); END;").await.unwrap();
+
+        // 2. Fetch lines via GET_LINE
+        let mut lines = Vec::new();
+        loop {
+            let params = vec![
+                BindParam::output(TnsType::Varchar, 32767),
+                BindParam::output(TnsType::Number, 22),
+            ];
+            let mut routine = ora_async::conn::routines::exec::ExecRoutine::with_params(
+                "BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;",
+                false,
+                0,
+                params,
+            );
+            let resp = routine.call(&mut conn).await.unwrap();
+            let line_val = resp.output_values.get(0).cloned().unwrap_or(OracleValue::Null);
+            let status_val = resp.output_values.get(1).cloned().unwrap_or(OracleValue::Null);
+            println!("GET_LINE: line={:?}, status={:?}", line_val, status_val);
+            match status_val {
+                OracleValue::Number(n) if n.is_zero() => {
+                    if let OracleValue::Text(s) = line_val {
+                        lines.push(s);
+                    }
+                }
+                OracleValue::Int(0) => {
+                    if let OracleValue::Text(s) = line_val {
+                        lines.push(s);
+                    }
+                }
+                _ => break,
+            }
+        }
+        println!("Captured lines: {:?}", lines);
+        assert_eq!(lines, vec!["Hello Line 1", "Hello Line 2"]);
     }
 }
