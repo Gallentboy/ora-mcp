@@ -81,6 +81,7 @@ pub fn init() -> LogGuard {
             let appender = RollingFileAppender::builder()
                 .rotation(Rotation::DAILY)
                 .filename_prefix("mcp.log")
+                .max_log_files(7)
                 .build(&dir);
             match appender {
                 Ok(appender) => {

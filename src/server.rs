@@ -222,6 +222,45 @@ impl OraMcp {
         }
     }
 
+    /// Remove a saved named database connection from the configuration file.
+    /// If the removed connection is currently active, its session is also disconnected.
+    #[tool(description = "Remove a saved named database connection from the configuration. If it is currently active, disconnects its session as well.")]
+    async fn remove_connection(
+        &self,
+        Parameters(args): Parameters<RemoveConnectionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = args.connection_name.trim().to_string();
+        if name.is_empty() {
+            return Err(McpError::invalid_params("connection_name must not be empty", None));
+        }
+
+        let outcome = self
+            .state
+            .remove_connection(&name)
+            .map_err(|msg| McpError::invalid_params(msg, None))?;
+
+        let disconnected_active_session = if let Some(session) = self.state.take_session_if_named(&name).await {
+            session.db.close();
+            true
+        } else {
+            false
+        };
+
+        tracing::info!(
+            "remove_connection: {name} (saved={}, disconnected_active_session={disconnected_active_session})",
+            outcome.saved
+        );
+
+        Ok(text_result(json!({
+            "removed": true,
+            "connection_name": name,
+            "saved": outcome.saved,
+            "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
+            "save_error": outcome.save_error,
+            "disconnected_active_session": disconnected_active_session,
+        })))
+    }
+
     /// Query connection and pool statistics for the active database session or a specified connection name.
     /// Returns local pool metrics (max_size, allocated, idle available, in-use, waiting)
     /// and Oracle server-side session metrics (current user sessions, active sessions, total sessions).
@@ -284,11 +323,12 @@ impl OraMcp {
         Parameters(args): Parameters<QueryArgs>,
     ) -> Result<CallToolResult, McpError> {
         let max_rows = args.effective_max_rows();
+        let budget = args.effective_output_budget();
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!("query ({}): {}", session.name(), OneLine(&args.sql, 120));
         let result = session
             .db()
-            .query(&args.sql, max_rows)
+            .query(&args.sql, max_rows, budget)
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
@@ -440,7 +480,7 @@ impl OraMcp {
         for (idx, stmt) in stmts.iter().enumerate() {
             executed_count += 1;
             let res = if crate::db::is_readonly_stmt(&stmt.sql) {
-                session.db().query(&stmt.sql, 1).await.map(|_| ExecOutcome::DdlOk)
+                session.db().query(&stmt.sql, 1, 16 * 1024).await.map(|_| ExecOutcome::DdlOk)
             } else {
                 session.db().execute(&stmt.sql).await
             };
@@ -616,6 +656,12 @@ pub struct AddConnectionArgs {
 pub struct DisconnectArgs {}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RemoveConnectionArgs {
+    /// The saved connection name to remove.
+    pub connection_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConnectionStatsArgs {
     /// Optional connection name. If omitted, returns stats for the currently active database session.
     pub connection_name: Option<String>,
@@ -631,12 +677,30 @@ pub struct QueryArgs {
     pub sql: String,
     /// Maximum number of rows to return (default 200, capped at 2000).
     pub max_rows: Option<usize>,
+    /// Total output size budget in KB (default 48, capped at 512). When the
+    /// serialized rows exceed this budget, collection stops at a complete row
+    /// boundary and `truncated=true` with reason `output_budget` is returned —
+    /// add WHERE filters, select fewer columns, or paginate.
+    pub output_budget_kb: Option<usize>,
 }
+
+/// 输出体积预算：默认 48KB（多数 MCP 客户端对单次工具响应的硬上限在
+/// 25~100KB，54KB 截断即客户端侧限制——预算在其之下保证 JSON 完整）。
+const DEFAULT_OUTPUT_BUDGET_KB: usize = 48;
+const HARD_OUTPUT_BUDGET_KB: usize = 512;
 
 impl QueryArgs {
     #[inline(always)]
     fn effective_max_rows(&self) -> usize {
         self.max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS)
+    }
+
+    #[inline(always)]
+    fn effective_output_budget(&self) -> usize {
+        self.output_budget_kb
+            .unwrap_or(DEFAULT_OUTPUT_BUDGET_KB)
+            .clamp(1, HARD_OUTPUT_BUDGET_KB)
+            * 1024
     }
 }
 
@@ -706,12 +770,21 @@ fn text_result(v: serde_json::Value) -> CallToolResult {
 }
 
 fn query_result_json(r: &crate::db::QueryResult) -> CallToolResult {
-    text_result(json!({
+    let mut v = json!({
         "columns": r.columns,
         "rows": r.rows,
         "row_count": r.row_count,
         "truncated": r.truncated,
-    }))
+        "approx_bytes": r.approx_bytes,
+    });
+    if let Some(reason) = r.truncation_reason {
+        v["truncation_reason"] = json!(reason);
+        v["hint"] = json!(match reason {
+            "output_budget" => "output size budget reached; add WHERE filters, select fewer columns, or raise output_budget_kb",
+            _ => "row limit reached; add WHERE filters or paginate",
+        });
+    }
+    text_result(v)
 }
 
 /// 惰性单行流式格式化包装器（零堆分配，避免在非目标日志级别下提前分配 String）：

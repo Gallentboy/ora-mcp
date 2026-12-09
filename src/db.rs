@@ -70,8 +70,12 @@ pub struct QueryResult {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<Value>>,
     pub row_count: usize,
-    /// 达到 max_rows 上限被截断时为 true，提示 LLM 加过滤条件或分页。
+    /// 在行边界被截断时为 true（行数上限或输出体积预算），提示 LLM 加过滤条件或分页。
     pub truncated: bool,
+    /// 截断原因（供 LLM 精准调整策略）
+    pub truncation_reason: Option<&'static str>,
+    /// 已收集行数据的 JSON 序列化字节数（不含表头），供预算诊断
+    pub approx_bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -209,9 +213,15 @@ impl Db {
     }
 
     /// 执行只读查询（SELECT/WITH，双保险再查一次首词）。
-    pub async fn query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+    pub async fn query(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        output_budget_bytes: usize,
+    ) -> Result<QueryResult, DbError> {
         require_readonly(sql)?;
-        self.run_query(sql, Vec::new(), max_rows).await
+        self.run_query(sql, Vec::new(), max_rows, output_budget_bytes)
+            .await
     }
 
     /// 执行写操作：DDL / DML / 匿名 PLSQL 块（成功后提交）。
@@ -233,9 +243,14 @@ impl Db {
             ));
         }
         let is_plsql = matches!(first_word(sql).as_str(), "BEGIN" | "DECLARE");
-        // Ok(Ok((affected, dbms_output))) = 语句+提交+输出捕获成功；
-        // Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
-        // Err(e) = 语句阶段失败（断线则换连接重试）
+        // 语句阶段失败的 PLSQL 块：异常前 PUT_LINE 的输出仍在会话缓冲区里，
+        // 服务器错误（连接仍可用）时尽力取回附进错误消息（SQL*Plus 同款体验）
+        #[derive(Debug)]
+        enum ExecAttempt {
+            Done { affected: u64, dbms_output: Vec<String> },
+            CommitFailed(String),
+            StmtFailed(String),
+        }
         let outcome = self
             .retry_on_wire(|| {
                 Box::pin(async {
@@ -248,7 +263,25 @@ impl Db {
                             .await;
                     }
                     // query() 当万能入口：列空 = 非查询语句，rows_affected() 有效
-                    let mut rs = conn.query(sql).await?;
+                    let mut rs = match conn.query(sql).await {
+                        Ok(rs) => rs,
+                        Err(e) => {
+                            if is_plsql && matches!(e, ora_async::Error::Server(_)) {
+                                let lines = fetch_dbms_output(&mut conn).await;
+                                if !lines.is_empty() {
+                                    let mut msg = driver_err_text(e);
+                                    msg.push_str("\nDBMS_OUTPUT（异常抛出前的输出）:");
+                                    for l in &lines {
+                                        msg.push_str("\n  ");
+                                        msg.push_str(l);
+                                    }
+                                    return Ok(ExecAttempt::StmtFailed(msg));
+                                }
+                            }
+                            // 断线/无输出：原样上抛（断线由 retry_on_wire 换连接重试）
+                            return Err(e);
+                        }
+                    };
                     let affected = rs.rows_affected();
                     let _ = rs.close().await;
                     // 驱动默认不自动提交：DML/PLSQL 显式提交，DDL 隐式提交、再 commit 无害
@@ -260,22 +293,26 @@ impl Db {
                             } else {
                                 Vec::new()
                             };
-                            Ok(Ok((affected, dbms_output)))
+                            Ok(ExecAttempt::Done { affected, dbms_output })
                         }
-                        Err(e) => Ok(Err(e.to_string())),
+                        Err(e) => Ok(ExecAttempt::CommitFailed(e.to_string())),
                     }
                 })
             })
             .await?;
 
         let (affected, dbms_output) = match outcome {
-            Ok(pair) => pair,
-            Err(commit_err) => {
+            ExecAttempt::Done {
+                affected,
+                dbms_output,
+            } => (affected, dbms_output),
+            ExecAttempt::CommitFailed(commit_err) => {
                 return Err(DbError::Sql(format!(
                     "语句已执行，但提交阶段连接中断（{commit_err}）。\
                      提交状态未知：请重新查询确认数据，必要时手动重做"
                 )))
             }
+            ExecAttempt::StmtFailed(msg) => return Err(DbError::Sql(msg)),
         };
 
         // CREATE OR REPLACE 程序单元：精准检查当前编译对象的 USER_ERRORS 状态
@@ -314,6 +351,7 @@ impl Db {
                 ora_async::BindParam::input(ora_async::BindValue::Text(filter.to_string()))
             ],
             500,
+            256 * 1024,
         )
         .await
     }
@@ -416,6 +454,7 @@ impl Db {
                  FROM dual",
                 Vec::new(),
                 1,
+                16 * 1024,
             )
             .await?;
         let extract = |i: usize| -> String {
@@ -446,6 +485,7 @@ impl Db {
         sql: &str,
         params: Vec<ora_async::BindParam>,
         max_rows: usize,
+        output_budget_bytes: usize,
     ) -> Result<QueryResult, DbError> {
         self.retry_on_wire(|| {
             Box::pin(async {
@@ -467,17 +507,32 @@ impl Db {
 
                 let mut rows = Vec::new();
                 let mut truncated = false;
+                let mut truncation_reason: Option<&'static str> = None;
+                let mut approx_bytes = 0usize;
                 loop {
                     match rs.next_row().await {
                         Ok(Some(row)) => {
-                            rows.push(
-                                row.take_values()
-                                    .into_iter()
-                                    .map(value_to_json)
-                                    .collect::<Vec<_>>(),
-                            );
+                            let row_json: Vec<Value> = row
+                                .take_values()
+                                .into_iter()
+                                .map(value_to_json)
+                                .collect();
+                            // 体积预算：在完整行边界停止，保证 JSON 永远合法
+                            //（客户端对超大响应会从中间硬砍，残缺 JSON 比
+                            // 少几行严重得多）；首行恒收入，防零行死循环
+                            let row_bytes = serde_json::to_string(&row_json)
+                                .map(|s| s.len())
+                                .unwrap_or(0);
+                            if !rows.is_empty() && approx_bytes + row_bytes > output_budget_bytes {
+                                truncated = true;
+                                truncation_reason = Some("output_budget");
+                                break;
+                            }
+                            approx_bytes += row_bytes;
+                            rows.push(row_json);
                             if rows.len() >= max_rows {
                                 truncated = true;
+                                truncation_reason = Some("max_rows");
                                 break;
                             }
                         }
@@ -496,6 +551,8 @@ impl Db {
                     columns,
                     rows,
                     truncated,
+                    truncation_reason,
+                    approx_bytes,
                 })
             })
         })
@@ -526,7 +583,7 @@ impl Db {
              FROM v$session",
             user = user_upper
         );
-        match self.run_query(&sql, Vec::new(), 1).await {
+        match self.run_query(&sql, Vec::new(), 1, 16 * 1024).await {
             Ok(qr) => {
                 let parse_col = |idx: usize| -> Option<u64> {
                     qr.rows.first()?.get(idx)?.as_str()?.parse::<u64>().ok()
@@ -744,6 +801,7 @@ impl Db {
                     unit_name.to_string(),
                 ))],
                 100,
+                256 * 1024,
             )
             .await?;
         let cell = |row: &Vec<Value>, i: usize| -> String {

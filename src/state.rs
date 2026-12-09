@@ -131,6 +131,56 @@ impl AppState {
         })
     }
 
+    /// 原子移除已保存连接并持久化到磁盘；若名称不存在返回 Err。
+    pub fn remove_connection(&self, name: &str) -> Result<AddOutcome, String> {
+        let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
+        let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
+
+        if let Some(path) = book.path.clone() {
+            if path.is_file() {
+                match ConnectionBook::read_from(&path) {
+                    Ok(mut fresh) => {
+                        fresh.path = Some(path);
+                        *book = fresh;
+                    }
+                    Err(e) => {
+                        tracing::warn!("reload connections before remove failed: {e}; 基于内存视图继续")
+                    }
+                }
+            }
+        }
+
+        if book.remove(name).is_none() {
+            return Err(format!(
+                "connection `{name}` not found; call `connections_list` to see available ones"
+            ));
+        }
+
+        let (saved, saved_to, save_error) = match book.save() {
+            Ok(p) => (true, Some(p), None),
+            Err(e) => {
+                tracing::error!("persist connection removal `{name}` failed: {e}");
+                (false, None, Some(e))
+            }
+        };
+        drop(lock);
+        Ok(AddOutcome {
+            saved,
+            saved_to,
+            save_error,
+        })
+    }
+
+    /// 若当前活动会话正是指定名称的连接，则取出并清空它（供移除连接时同步断开）。
+    pub async fn take_session_if_named(&self, name: &str) -> Option<Session> {
+        let mut guard = self.session.write().await;
+        if guard.as_ref().is_some_and(|s| s.name == name) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
     /// 幂等复用检查：如果当前会话已经连着目标库，且连接池测活（ping）依然健康，
     /// 直接复用已有连接池，无需销毁重建和重新走 TCP 认证握手。
     pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {

@@ -193,6 +193,12 @@ impl ConnectionBook {
         true
     }
 
+    /// 移除指定名称的连接；不存在返回 None。
+    #[inline]
+    pub fn remove(&mut self, name: &str) -> Option<ConnectionDef> {
+        self.connections.remove(name)
+    }
+
     /// 原子落盘（tmp + rename，写一半崩溃不损坏现有配置）。
     /// 二进制格式追加 chmod 600（仅当前 OS 用户可读）；TOML 保持明文。
     pub fn save(&self) -> Result<PathBuf, String> {
