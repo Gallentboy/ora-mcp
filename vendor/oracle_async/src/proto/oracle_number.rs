@@ -522,6 +522,28 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
         rest
     };
 
+    fn finalize_exp(exp: i32, raw_exp: usize, val: &str) -> Result<i32> {
+        let delta = i32::try_from(raw_exp)
+            .map_err(|_| Error::Decode(format!("exponent overflow in number string: {val}")))?
+            .checked_sub(1)
+            .ok_or_else(|| Error::Decode(format!("exponent overflow in number string: {val}")))?;
+        exp.checked_add(delta)
+            .ok_or_else(|| Error::Decode(format!("exponent overflow in number string: {val}")))
+    }
+
+    fn strip_leading_zeros<'a>(digits: &'a [u8], exp: i32, val: &str) -> Result<(&'a [u8], i32)> {
+        let mut lead = 0usize;
+        while lead + 1 < digits.len() && digits[lead] == b'0' {
+            lead += 1;
+        }
+        let lead_i32 = i32::try_from(lead)
+            .map_err(|_| Error::Decode(format!("exponent overflow in number string: {val}")))?;
+        let adj_exp = exp
+            .checked_sub(lead_i32)
+            .ok_or_else(|| Error::Decode(format!("exponent overflow in number string: {val}")))?;
+        Ok((&digits[lead..], adj_exp))
+    }
+
     let (digits_bytes, owned_digits): (&[u8], Option<Vec<u8>>) = if body.len() <= 64 {
         let mut stack = [0u8; 64];
         let mut len = 0usize;
@@ -534,20 +556,19 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
                 len += 1;
             }
         }
-        if let Some(dp) = dot_pos {
-            exp += dp as i32 - 1;
-        } else {
-            exp += len as i32 - 1;
-        }
+        let raw_exp = dot_pos.unwrap_or(len);
+        exp = finalize_exp(exp, raw_exp, val)?;
         let slice = &stack[..len];
         if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
             return Err(Error::Decode(format!("invalid number string: {val}")));
         }
+        let (trimmed_digits, adj_exp) = strip_leading_zeros(slice, exp, val)?;
+        exp = adj_exp;
         let mut out = [0u8; 22];
-        if let Some(n) = encode_mantissa_into(slice, exp, negative, &mut out) {
+        if let Some(n) = encode_mantissa_into(trimmed_digits, exp, negative, &mut out) {
             return Ok(out[..n].to_vec());
         }
-        (b"", Some(slice.to_vec()))
+        (b"", Some(trimmed_digits.to_vec()))
     } else {
         let mut mantissa = Vec::with_capacity(body.len());
         let mut dot_pos = None;
@@ -558,15 +579,15 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
                 mantissa.push(b);
             }
         }
-        if let Some(dp) = dot_pos {
-            exp += dp as i32 - 1;
-        } else {
-            exp += mantissa.len() as i32 - 1;
-        }
+        let raw_exp = dot_pos.unwrap_or(mantissa.len());
+        exp = finalize_exp(exp, raw_exp, val)?;
         if mantissa.is_empty() || !mantissa.iter().all(u8::is_ascii_digit) {
             return Err(Error::Decode(format!("invalid number string: {val}")));
         }
-        (b"", Some(mantissa))
+        let (trimmed_digits, adj_exp) = strip_leading_zeros(&mantissa, exp, val)?;
+        exp = adj_exp;
+        let trimmed_vec = trimmed_digits.to_vec();
+        (b"", Some(trimmed_vec))
     };
     let m = owned_digits.as_deref().unwrap_or(digits_bytes);
     let m_str = std::str::from_utf8(m).unwrap_or("");
@@ -764,5 +785,26 @@ mod encode_tests {
         }
         assert!(decode_number_to_decimal(&[129]).is_err());
         assert!(decode_number_to_decimal(&[1]).is_err());
+    }
+
+    #[test]
+    fn encode_decimal_str_canonical_and_overflow() {
+        assert_eq!(encode_decimal_str_to_number("0.5").unwrap(), vec![192, 51]);
+        assert_eq!(
+            encode_decimal_str_to_number("-0.5").unwrap(),
+            vec![63, 51, 102]
+        );
+        assert_eq!(encode_decimal_str_to_number("0.005").unwrap(), vec![191, 51]);
+        assert_eq!(
+            encode_decimal_str_to_number("000123").unwrap(),
+            encode_decimal_str_to_number("123").unwrap()
+        );
+        assert_eq!(encode_decimal_str_to_number("0.0").unwrap(), vec![0x80]);
+        assert_eq!(encode_decimal_str_to_number("-0.0").unwrap(), vec![0x80]);
+        assert_eq!(
+            decode_number(&encode_decimal_str_to_number(".5").unwrap()).unwrap(),
+            "0.5"
+        );
+        assert!(encode_decimal_str_to_number("12.5e2147483647").is_err());
     }
 }

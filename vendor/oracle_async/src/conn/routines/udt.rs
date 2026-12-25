@@ -151,7 +151,6 @@ pub async fn read_udt_value(
         conn.ensure_in_buffer(1).await?;
         let first = conn.in_buffer[0];
         let raw = if first == 0 || first == 0xFF || first == 0xFD {
-            conn.ensure_in_buffer(1).await?;
             {
                 use bytes::Buf as _;
                 conn.in_buffer.advance(1);

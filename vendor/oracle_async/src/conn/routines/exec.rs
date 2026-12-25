@@ -348,7 +348,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     // 解析，读走不存在的字段导致流错位——真机上长 SQL /
                     // 含中文语句的响应流会以「invalid int size」类解码错误暴露
                     conn.reset_read_buffer();
-                    let mut w = TtcWriter::new();
+                    let mut w = TtcWriter::with_capacity(8);
                     w.put_bytes(&[19]);
                     conn.send_writer(w).await?;
                     continue;
@@ -573,7 +573,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     }
                     19 => {
                         conn.reset_read_buffer();
-                        let mut w = TtcWriter::new();
+                        let mut w = TtcWriter::with_capacity(8);
                         w.put_bytes(&[19]);
                         conn.send_writer(w).await?;
                         continue;
@@ -585,6 +585,9 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                             conn.close_cursor(s.cursor_id).await?;
                             cursor_id = 0;
                         } else if s.ret_code != 0 {
+                            if cursor_id != 0 {
+                                let _ = conn.close_cursor(cursor_id).await;
+                            }
                             let msg_str = crate::proto::charset::decode(
                                 &s.error_message.unwrap_or_default(),
                                 conn.server_charset as u32,
@@ -593,7 +596,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                                 code: s.ret_code,
                                 message: msg_str,
                             }));
-                        } else {
+                        } else if s.cursor_id != 0 {
                             cursor_id = s.cursor_id;
                         }
                         break;

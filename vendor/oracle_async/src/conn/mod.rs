@@ -578,30 +578,36 @@ impl Conn {
         Ok(())
     }
 
+    #[inline]
     pub fn server_version(&self) -> &str {
         &self.server_version_str
     }
 
+    #[inline]
     pub fn session_id(&self) -> u32 {
         self.session_id
     }
 
     /// 真实数据库版本号文本（如 "11.2.0.4.0"；未取得为空）
+    #[inline]
     pub fn db_version(&self) -> &str {
         &self.db_version_text
     }
 
     /// 完整版本 banner（OCI 同源，如 "Oracle Database 11g … Release 11.2.0.4.0 …"）
+    #[inline]
     pub fn db_version_banner(&self) -> &str {
         &self.db_version_info
     }
 
     /// NLS 会话参数（连接时加载；未加载成功为 None）
+    #[inline]
     pub fn nls(&self) -> Option<&routines::nls::NlsData> {
         self.nls.as_deref()
     }
 
     /// 数据库主版本（未取得为 0）
+    #[inline]
     pub fn db_version_major(&self) -> u32 {
         self.db_version_major
     }

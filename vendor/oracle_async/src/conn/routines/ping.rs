@@ -18,7 +18,7 @@ impl PingRoutine {
 impl Routine<()> for PingRoutine {
     async fn call(&mut self, conn: &mut Conn) -> Result<()> {
         debug!("Pinging Oracle server (MsgCode 3, Op 0x93)");
-        let mut writer = TtcWriter::new();
+        let mut writer = TtcWriter::with_capacity(8);
         writer.put_bytes(&[3, 0x93, 0]);
         conn.send_request(writer).await?;
 

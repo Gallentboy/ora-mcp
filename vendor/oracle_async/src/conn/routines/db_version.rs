@@ -30,7 +30,7 @@ impl GetDbVersionRoutine {
 #[async_trait]
 impl Routine<DbVersion> for GetDbVersionRoutine {
     async fn call(&mut self, conn: &mut Conn) -> Result<DbVersion> {
-        let mut w = TtcWriter::new();
+        let mut w = TtcWriter::with_capacity(16);
         w.put_bytes(&[3, 0x3B, 0, 1]);
         w.put_uint(0x100, 2, true, true);
         w.put_bytes(&[1, 1]);

@@ -209,7 +209,12 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let taken = match args.connection_name.as_deref().map(str::trim) {
+        let taken = match args
+            .connection_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(name) => self.state.take_session_by_name(name).await,
             None => self.state.take_session().await,
         };
@@ -364,7 +369,11 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let requested_name = args.connection_name.as_deref().map(str::trim);
+        let requested_name = args
+            .connection_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         // 尝试获取当前活跃会话
         let session = self.state.session().await.ok();

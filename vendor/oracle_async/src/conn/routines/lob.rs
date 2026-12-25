@@ -245,7 +245,7 @@ pub async fn create_temporary(conn: &mut Conn, clob: bool) -> Result<LobRef> {
         lob.source_offset = 0;
     }
 
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, &lob, 0x110, conn.ttc_version);
     debug!(
         "Creating temporary {} LOB",
@@ -330,7 +330,7 @@ pub async fn get_data_with_offset(
     lob.source_offset = offset + 1;
     lob.send_size = true;
 
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, lob, 0x2, conn.ttc_version);
     trace!("Read LOB data: offset={offset}, count={count}");
     conn.send_writer(w).await?;
@@ -344,7 +344,7 @@ pub async fn append(conn: &mut Conn, src: &mut LobRef, dest_locator: Vec<u8>) ->
     src.initialize();
     src.dest_locator = dest_locator;
     src.dest_len = src.dest_locator.len();
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, src, 0x80, conn.ttc_version);
     debug!("Append LOB (dest {} bytes)", src.dest_len);
     conn.send_writer(w).await?;
@@ -355,7 +355,7 @@ pub async fn append(conn: &mut Conn, src: &mut LobRef, dest_locator: Vec<u8>) ->
 /// 释放临时 LOB（go-ora freeTemporary，opID 0x111）
 pub async fn free_temporary(conn: &mut Conn, lob: &mut LobRef) -> Result<()> {
     lob.initialize();
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, lob, 0x111, conn.ttc_version);
     debug!("Freeing temporary LOB");
     conn.send_writer(w).await?;
@@ -379,7 +379,7 @@ pub async fn open(conn: &mut Conn, lob: &mut LobRef, mode: i64, op_id: u32) -> R
     lob.initialize();
     lob.size = mode as u64;
     lob.send_size = true;
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, lob, op_id, conn.ttc_version);
     conn.send_writer(w).await?;
     let mut sink = Vec::new();
@@ -388,7 +388,7 @@ pub async fn open(conn: &mut Conn, lob: &mut LobRef, mode: i64, op_id: u32) -> R
 
 pub async fn close(conn: &mut Conn, lob: &mut LobRef, op_id: u32) -> Result<()> {
     lob.initialize();
-    let mut w = TtcWriter::new();
+    let mut w = TtcWriter::with_capacity(128);
     write_op(&mut w, lob, op_id, conn.ttc_version);
     conn.send_writer(w).await?;
     let mut sink = Vec::new();

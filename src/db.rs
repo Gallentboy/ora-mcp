@@ -1711,7 +1711,8 @@ struct ProgramUnit {
 /// 归一化单个 SQL 标识符：双引号包裹则保留原大小写（还原 `""`），否则转大写（Unicode）。
 fn normalize_sql_ident(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+    if s.starts_with('"') {
+        let inner = s.strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
         if inner.is_empty() {
             None
         } else if inner.contains("\"\"") {

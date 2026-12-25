@@ -264,20 +264,29 @@ pub fn count_bind_placeholders(sql: &str) -> usize {
                     None
                 };
                 if let Some(delim_idx) = q_pos
-                    && let Some(&open) = bytes.get(delim_idx)
+                    && let Some(open) = sql[delim_idx..].chars().next()
                 {
                     let close = match open {
-                        b'[' => b']',
-                        b'{' => b'}',
-                        b'(' => b')',
-                        b'<' => b'>',
+                        '[' => ']',
+                        '{' => '}',
+                        '(' => ')',
+                        '<' => '>',
                         other => other,
                     };
-                    let mut j = delim_idx + 1;
-                    while j + 1 < bytes.len() && !(bytes[j] == close && bytes[j + 1] == b'\'') {
+                    let mut close_buf = [0u8; 4];
+                    let close_bytes = close.encode_utf8(&mut close_buf).as_bytes();
+                    let mut j = delim_idx + open.len_utf8();
+                    let mut end = bytes.len();
+                    while j + close_bytes.len() < bytes.len() {
+                        if &bytes[j..j + close_bytes.len()] == close_bytes
+                            && bytes[j + close_bytes.len()] == b'\''
+                        {
+                            end = j + close_bytes.len() + 1;
+                            break;
+                        }
                         j += 1;
                     }
-                    i = (j + 2).min(bytes.len());
+                    i = end;
                     continue;
                 }
             }
@@ -369,9 +378,9 @@ mod tests {
             count_bind_placeholders("SELECT /* ' */ :a FROM dual -- \" \nWHERE b = :b"),
             2
         );
-        // Oracle q'...' / nq'...' 自定义定界符字符串内不算
+        // Oracle q'...' / nq'...' 自定义定界符字符串内不算（含多字节 UTF-8 定界符，非成对括号以同字符闭合）
         assert_eq!(
-            count_bind_placeholders("SELECT q'[:x]' , nq'{:y}' , :z FROM dual"),
+            count_bind_placeholders("SELECT q'[:x]' , nq'{:y}' , q'「:w「' , :z FROM dual"),
             1
         );
         // 同名重复出现按次数计

@@ -50,7 +50,7 @@ impl Routine<FetchResponse> for FetchRoutine {
     async fn call(&mut self, conn: &mut Conn) -> Result<FetchResponse> {
         // go-ora _fetch 的专用短包（非 TTCOEXEC）：[3, 5, 0] + cursorID + 行数。
         // 重发 0x5E 形态会报 ORA-01002（fetch out of sequence，真机实测）。
-        let mut writer = TtcWriter::new();
+        let mut writer = TtcWriter::with_capacity(16);
         writer.put_bytes(&[3, 5, 0]);
         writer.put_uint(self.cursor_id as u64, 2, true, true);
         writer.put_uint(self.count as u64, 2, true, true);
@@ -157,7 +157,7 @@ impl Routine<FetchResponse> for FetchRoutine {
                     // 服务端流控信号（v2 case 19 全语义）：清残留、回写 19、
                     // 继续读——不能落到 other 的静默跳过（不回 ACK 流就错位）
                     conn.reset_read_buffer();
-                    let mut w = TtcWriter::new();
+                    let mut w = TtcWriter::with_capacity(8);
                     w.put_bytes(&[19]);
                     conn.send_writer(w).await?;
                     continue;
