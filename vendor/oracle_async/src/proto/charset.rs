@@ -51,12 +51,18 @@ pub fn encode(text: &str, charset_id: u32) -> std::borrow::Cow<'_, [u8]> {
     match charset_id {
         870..=873 => Cow::Borrowed(text.as_bytes()),
         2000 => {
-            let (cow, _, _) = UTF_16BE.encode(text);
-            Cow::Owned(cow.into_owned())
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            Cow::Owned(out)
         }
         2002 => {
-            let (cow, _, _) = UTF_16LE.encode(text);
-            Cow::Owned(cow.into_owned())
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Cow::Owned(out)
         }
         _ if text.is_ascii() => Cow::Borrowed(text.as_bytes()),
         852 => {
@@ -125,8 +131,10 @@ mod tests {
             Cow::Borrowed(s) if s == "hello 中文".as_bytes()
         ));
         assert!(matches!(encode("中文", 852), Cow::Owned(_)));
-        assert!(matches!(encode("A", 2000), Cow::Owned(_)));
-        assert!(matches!(encode("A", 2002), Cow::Owned(_)));
+        assert_eq!(encode("A", 2000).as_ref(), &[0x00, 0x41]);
+        assert_eq!(encode("A", 2002).as_ref(), &[0x41, 0x00]);
+        assert_eq!(encode("中文", 2000).as_ref(), &[0x4E, 0x2D, 0x65, 0x87]);
+        assert_eq!(encode("中文", 2002).as_ref(), &[0x2D, 0x4E, 0x87, 0x65]);
     }
 
     #[test]

@@ -382,6 +382,40 @@ impl Conn {
         Ok(Some(out))
     }
 
+    /// 复用调用方缓冲读取 CLR 字节流（NULL/空标记返回 `false`，有效数据写入 `out` 返回 `true`）。
+    pub async fn read_clr_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        out.clear();
+        self.ensure_in_buffer(1).await?;
+        let first = self.in_buffer[0];
+        if first == 0 || first == 0xFF || first == 0xFD {
+            self.in_buffer.advance(1);
+            return Ok(false);
+        }
+        if first != 0xFE {
+            let len = first as usize;
+            self.ensure_in_buffer(1 + len).await?;
+            self.in_buffer.advance(1);
+            out.extend_from_slice(&self.in_buffer[..len]);
+            self.in_buffer.advance(len);
+            return Ok(true);
+        }
+        // 分块形态：0xFE + (块长 + 块数据)* + 0
+        self.in_buffer.advance(1);
+        loop {
+            self.ensure_in_buffer(1).await?;
+            let chunk_len = self.in_buffer[0] as usize;
+            if chunk_len == 0 {
+                self.in_buffer.advance(1);
+                break;
+            }
+            self.ensure_in_buffer(1 + chunk_len).await?;
+            self.in_buffer.advance(1);
+            out.extend_from_slice(&self.in_buffer[..chunk_len]);
+            self.in_buffer.advance(chunk_len);
+        }
+        Ok(true)
+    }
+
     /// 动态读取 DLC（长度前缀 int(4,comp) + CLR），按需补包。
     pub async fn read_dlc(&mut self) -> Result<Option<Vec<u8>>> {
         let length = self.read_ci(4).await? as usize;

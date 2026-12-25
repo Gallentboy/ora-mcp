@@ -58,17 +58,6 @@ impl Drop for TxConnDropGuard<'_> {
     }
 }
 
-/// 提交/回滚阶段取消守卫：仅在返回 `Ok(())` 后 disarm，否则销毁连接避免脏事务回池。
-struct DiscardConnDropGuard(Option<deadpool::managed::Object<ConnManager>>);
-
-impl Drop for DiscardConnDropGuard {
-    fn drop(&mut self) {
-        if let Some(conn) = self.0.take() {
-            let _raw = deadpool::managed::Object::take(conn);
-        }
-    }
-}
-
 /// deadpool 管理器：建连 + ping 回收。
 struct ConnManager {
     opts: ora_async::Opts,
@@ -211,14 +200,22 @@ impl Db {
                 "no active transaction; call `begin_tx` first".into(),
             ));
         };
+        let mut tx_guard = TxConnDropGuard {
+            conn: Some(conn),
+            in_tx_flag: &self.in_tx_flag,
+        };
+        let res = if let Some(conn_ref) = tx_guard.conn.as_mut() {
+            conn_ref.commit().await.map_err(db_error_from)
+        } else {
+            Ok(())
+        };
+        if res.is_ok() {
+            let _ok_conn = tx_guard.conn.take();
+        }
+        drop(tx_guard);
         self.in_tx_flag
             .store(false, std::sync::atomic::Ordering::Release);
-        let mut discard = DiscardConnDropGuard(Some(conn));
-        if let Some(conn_ref) = discard.0.as_mut() {
-            conn_ref.commit().await.map_err(db_error_from)?;
-        }
-        let _ok_conn = discard.0.take();
-        Ok(())
+        res
     }
 
     /// 回滚当前显式事务并归还连接至池；若回滚失败或取消则直接销毁连接，避免脏事务回池。
@@ -231,14 +228,22 @@ impl Db {
                 "no active transaction; call `begin_tx` first".into(),
             ));
         };
+        let mut tx_guard = TxConnDropGuard {
+            conn: Some(conn),
+            in_tx_flag: &self.in_tx_flag,
+        };
+        let res = if let Some(conn_ref) = tx_guard.conn.as_mut() {
+            conn_ref.rollback().await.map_err(db_error_from)
+        } else {
+            Ok(())
+        };
+        if res.is_ok() {
+            let _ok_conn = tx_guard.conn.take();
+        }
+        drop(tx_guard);
         self.in_tx_flag
             .store(false, std::sync::atomic::Ordering::Release);
-        let mut discard = DiscardConnDropGuard(Some(conn));
-        if let Some(conn_ref) = discard.0.as_mut() {
-            conn_ref.rollback().await.map_err(db_error_from)?;
-        }
-        let _ok_conn = discard.0.take();
-        Ok(())
+        res
     }
 
     /// 当前会话是否处于显式事务中（无锁读取）。
@@ -343,8 +348,8 @@ impl Db {
         if let Some(secs) = timeout_secs {
             let clamped = secs.clamp(1, 300);
             let dur = std::time::Duration::from_secs(clamped);
-            // 事务路径：超时直接销毁 tx_conn 并重置 in_tx_flag，避免失步连接污染后续语句
-            if self.in_tx() {
+            // 事务路径：与 run_query 一致直接加锁判态，超时销毁 tx_conn 并重置 in_tx_flag
+            {
                 let mut guard = self.tx_conn.lock().await;
                 if let Some(conn) = guard.take() {
                     let mut tx_guard = TxConnDropGuard {
@@ -1579,7 +1584,6 @@ pub(crate) fn is_readonly_stmt(sql: &str) -> bool {
 
 /// 跳过前导空白、`--` 行注释、`/* ... */` 块注释及 `(`，返回首个关键词切片（零分配）。
 /// 同时在紧邻关键词的 `/*` 或 `--` 处截断，兼容 `SELECT/*+ HINT */1`。
-#[inline]
 fn first_word(sql: &str) -> &str {
     let mut s = sql;
     loop {

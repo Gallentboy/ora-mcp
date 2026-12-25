@@ -185,11 +185,80 @@ pub fn decode_number_to_f64(b: &[u8]) -> Result<f64> {
     s.parse::<f64>().map_err(|e| Error::Decode(format!("failed to parse f64 from '{s}': {e}")))
 }
 
-/// NUMBER 字节 → Decimal（同上，逐单元格热点）
+/// NUMBER 字节 → Decimal（零分配快路径 + 极端值回落字符串解析）
 #[inline]
 pub fn decode_number_to_decimal(b: &[u8]) -> Result<Decimal> {
+    if is_zero(b) {
+        return Ok(Decimal::ZERO);
+    }
+    if let Some(dec) = try_decode_number_to_decimal_fast(b) {
+        return Ok(dec);
+    }
     let s = decode_number(b)?;
     Decimal::from_str(&s).map_err(|e| Error::Decode(format!("failed to parse Decimal from '{s}': {e}")))
+}
+
+fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
+    if b.len() < 2 || b == [255, 101] || b == [0] {
+        return None;
+    }
+    let positive = is_positive(b);
+    let (exp, digits_slice): (i32, &[u8]) = if positive {
+        ((b[0] & 0x7F).wrapping_sub(65) as i8 as i32, &b[1..])
+    } else {
+        let actual_len = if b.len() == 21 && *b.last()? != 102 {
+            b.len()
+        } else {
+            b.len().saturating_sub(1)
+        };
+        if actual_len < 2 {
+            return None;
+        }
+        (
+            (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8 as i32,
+            &b[1..actual_len],
+        )
+    };
+    if digits_slice.is_empty() {
+        return None;
+    }
+
+    let mut mantissa: i128 = 0;
+    for &byte in digits_slice {
+        let d = if positive {
+            byte.wrapping_sub(1)
+        } else {
+            101u8.wrapping_sub(byte)
+        };
+        if d >= 100 {
+            return None;
+        }
+        mantissa = mantissa.checked_mul(100)?.checked_add(d as i128)?;
+    }
+
+    // 数值 = mantissa * 100^(exp - (digits_slice.len() - 1))
+    let pow100 = exp - (digits_slice.len() as i32 - 1);
+    let scale = if pow100 >= 0 {
+        let zeros = pow100.checked_mul(2)?;
+        if zeros > 28 {
+            return None;
+        }
+        for _ in 0..zeros {
+            mantissa = mantissa.checked_mul(10)?;
+        }
+        0u32
+    } else {
+        let s = (-pow100).checked_mul(2)?;
+        if s > 28 {
+            return None;
+        }
+        s as u32
+    };
+
+    if !positive {
+        mantissa = mantissa.checked_neg()?;
+    }
+    Decimal::try_from_i128_with_scale(mantissa, scale).ok()
 }
 
 /// Oracle NUMBER 编码核心——go-ora `(*Number).encode` 逐字节复刻。
@@ -200,51 +269,61 @@ pub fn decode_number_to_decimal(b: &[u8]) -> Result<Decimal> {
 /// base-100 位（负数取 100-b 补数）→ 首字节写指数（正 = exp/2+1|0x80、
 /// 负 = ^(exp/2+1+64)）→ 负数且位数 <21 时尾部补 0x66 终止标记。
 fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
-    let mut m: Vec<u8> = mantissa.bytes().collect();
+    let mut m = mantissa.as_bytes();
     // 去尾零
-    while m.len() > 1 && *m.last().unwrap() == b'0' {
-        m.pop();
+    while m.len() > 1 && m[m.len() - 1] == b'0' {
+        m = &m[..m.len() - 1];
     }
     if m.is_empty() || m.iter().all(|&b| b == b'0') {
         return vec![0x80];
     }
-    if exp % 2 == 0 {
-        m.insert(0, b'0');
-    }
-    let mantissa_len = m.len();
+    let prepend_zero = exp % 2 == 0;
+    let mantissa_len = m.len() + usize::from(prepend_zero);
     let mut size = 1 + mantissa_len.div_ceil(2);
     if negative && mantissa_len < 21 {
         size += 1;
     }
-    let mut data = vec![0u8; size];
+    let mut data = Vec::with_capacity(size);
 
+    let header_exp = {
+        if exp < 0 {
+            exp -= 1;
+        }
+        (exp / 2) + 1
+    };
+    data.push(if negative {
+        (header_exp + 64) as u8 ^ 0x7f
+    } else {
+        (header_exp + 64) as u8 | 0x80
+    });
+
+    let digit_at = |idx: usize| -> u8 {
+        if prepend_zero {
+            if idx == 0 {
+                0
+            } else {
+                m[idx - 1] - b'0'
+            }
+        } else {
+            m[idx] - b'0'
+        }
+    };
     let mut i = 0;
     while i < mantissa_len {
-        let mut b = 10 * (m[i] - b'0');
-        if i < mantissa_len - 1 {
-            b += m[i + 1] - b'0';
+        let mut b = 10 * digit_at(i);
+        if i + 1 < mantissa_len {
+            b += digit_at(i + 1);
         }
         if negative {
             b = 100 - b;
         }
-        data[1 + i / 2] = b + 1;
+        data.push(b + 1);
         i += 2;
     }
 
     if negative && mantissa_len < 21 {
-        let last = data.len() - 1;
-        data[last] = 0x66;
+        data.push(0x66);
     }
-
-    if exp < 0 {
-        exp -= 1;
-    }
-    exp = (exp / 2) + 1;
-    data[0] = if negative {
-        (exp + 64) as u8 ^ 0x7f
-    } else {
-        (exp + 64) as u8 | 0x80
-    };
     data
 }
 
@@ -454,5 +533,36 @@ mod encode_tests {
     fn decode_number_rejects_truncated_one_byte() {
         assert!(decode_number(&[129]).is_err());
         assert!(decode_number(&[1]).is_err());
+    }
+
+    #[test]
+    fn decode_number_to_decimal_fast_matches_legacy() {
+        let ints = [0i64, 1, -1, 42, -42, 12300, -12300, i64::MAX, i64::MIN];
+        for v in ints {
+            let bytes = encode_i64_to_number(v);
+            let fast = decode_number_to_decimal(&bytes).unwrap();
+            let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
+            assert_eq!(fast, legacy, "mismatch for int {v}");
+        }
+        let decs = [
+            "0",
+            "0.000123",
+            "-0.000123",
+            "1.5",
+            "-1.5",
+            "123.45",
+            "-98765.4321",
+            "9999999999999999999999999999",
+            "-9999999999999999999999999999",
+        ];
+        for s in decs {
+            let d = Decimal::from_str(s).unwrap();
+            let bytes = encode_decimal_to_number(&d).unwrap();
+            let fast = decode_number_to_decimal(&bytes).unwrap();
+            let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
+            assert_eq!(fast, legacy, "mismatch for decimal {s}");
+        }
+        assert!(decode_number_to_decimal(&[129]).is_err());
+        assert!(decode_number_to_decimal(&[1]).is_err());
     }
 }

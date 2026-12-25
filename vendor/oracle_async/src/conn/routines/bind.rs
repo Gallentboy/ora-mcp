@@ -111,33 +111,57 @@ impl BindParam {
         }
     }
 
-    /// 值 → 线缆字节（go-ora encodePrimValue）
-    fn encode_value(&self, charset_id: u32) -> Result<Vec<u8>> {
-        Ok(match &self.value {
-            BindValue::Null => Vec::new(),
-            BindValue::Text(s) => crate::proto::charset::encode(s, charset_id).into_owned(),
-            BindValue::Int(v) => encode_i64_to_number(*v),
-            BindValue::Float(v) => encode_f64_to_number(*v)?,
-            BindValue::Number(d) => encode_decimal_to_number(d)?,
-            BindValue::Bool(b) => {
-                if *b {
-                    vec![1, 1]
-                } else {
-                    vec![1, 0]
-                }
+    /// 值直接写入线缆缓冲（避免 Text/Bytes/Bool/Date/Timestamp/TimestampTz 的临时堆分配）
+    fn write_value(&self, w: &mut crate::io::TtcWriter, charset_id: u32) -> Result<()> {
+        let put = |w: &mut crate::io::TtcWriter, bytes: &[u8]| {
+            if bytes.is_empty() {
+                w.put_byte(0); // NULL
+            } else {
+                w.put_clr(bytes);
             }
-            BindValue::Bytes(b) => b.clone(),
-            BindValue::Date(d) => encode_date(*d).to_vec(),
-            BindValue::Timestamp(t) => encode_datetime(*t).to_vec(),
+        };
+        match &self.value {
+            BindValue::Null => w.put_byte(0),
+            BindValue::Text(s) => {
+                let encoded = crate::proto::charset::encode(s, charset_id);
+                put(w, encoded.as_ref());
+            }
+            BindValue::Int(v) => {
+                let bytes = encode_i64_to_number(*v);
+                put(w, &bytes);
+            }
+            BindValue::Float(v) => {
+                let bytes = encode_f64_to_number(*v)?;
+                put(w, &bytes);
+            }
+            BindValue::Number(d) => {
+                let bytes = encode_decimal_to_number(d)?;
+                put(w, &bytes);
+            }
+            BindValue::Bool(b) => {
+                let bytes: [u8; 2] = if *b { [1, 1] } else { [1, 0] };
+                w.put_clr(&bytes);
+            }
+            BindValue::Bytes(b) => put(w, b),
+            BindValue::Date(d) => {
+                let bytes = encode_date(*d);
+                w.put_clr(&bytes);
+            }
+            BindValue::Timestamp(t) => {
+                let bytes = encode_datetime(*t);
+                w.put_clr(&bytes);
+            }
             BindValue::TimestampTz(t) => {
                 // 时区时间戳：11 字节本地时间 + 时区偏移两字节
-                let local = t.naive_utc();
-                let mut b = encode_datetime(local).to_vec();
-                b.push(20); // 偏移小时 + 20（UTC 即 0+20）
-                b.push(60); // 偏移分钟 + 60
-                b
+                let dt = encode_datetime(t.naive_utc());
+                let mut bytes = [0u8; 13];
+                bytes[..11].copy_from_slice(&dt);
+                bytes[11] = 20; // 偏移小时 + 20（UTC 即 0+20）
+                bytes[12] = 60; // 偏移分钟 + 60
+                w.put_clr(&bytes);
             }
-        })
+        }
+        Ok(())
     }
 
     /// 参数元数据（`ParameterInfo.write` 的字段集）
@@ -190,12 +214,7 @@ pub fn write_params(
         if !parse && p.direction == Direction::Output {
             continue;
         }
-        let bytes = p.encode_value(charset_id)?;
-        if bytes.is_empty() {
-            w.put_byte(0); // NULL
-        } else {
-            w.put_clr(&bytes);
-        }
+        p.write_value(w, charset_id)?;
     }
     Ok(())
 }
@@ -322,17 +341,24 @@ mod tests {
     fn param_value_encoding() {
         // 字符串按服务器字符集编码（852 = GBK）
         let p = BindParam::input(BindValue::Text("中文".into()));
-        let enc = p.encode_value(852).unwrap();
-        assert_eq!(crate::proto::charset::decode(&enc, 852), "中文");
+        let mut w = TtcWriter::new();
+        p.write_value(&mut w, 852).unwrap();
+        let bytes = w.freeze();
+        assert_eq!(crate::proto::charset::decode(&bytes[1..], 852), "中文");
         // 整数走 NUMBER 编码
         let p = BindParam::input(BindValue::Int(42));
+        let mut w = TtcWriter::new();
+        p.write_value(&mut w, 852).unwrap();
+        let bytes = w.freeze();
         assert_eq!(
-            crate::proto::oracle_number::decode_number_to_i64(&p.encode_value(852).unwrap()).unwrap(),
+            crate::proto::oracle_number::decode_number_to_i64(&bytes[1..]).unwrap(),
             42
         );
-        // NULL 编码为空（线缆上写单字节 0）
+        // NULL 写单字节 0
         let p = BindParam::input(BindValue::Null);
-        assert!(p.encode_value(852).unwrap().is_empty());
+        let mut w = TtcWriter::new();
+        p.write_value(&mut w, 852).unwrap();
+        assert_eq!(w.freeze().as_ref(), &[0u8]);
     }
 
     #[test]
@@ -340,6 +366,12 @@ mod tests {
         let params = vec![
             BindParam::input(BindValue::Int(7)),
             BindParam::input(BindValue::Text("hi".into())),
+            BindParam::input(BindValue::Bool(true)),
+            BindParam::input(BindValue::Bool(false)),
+            BindParam::input(BindValue::Bytes(vec![1, 2, 3])),
+            BindParam::input(BindValue::Null),
+            BindParam::input(BindValue::Float(1.5)),
+            BindParam::input(BindValue::Number(rust_decimal::Decimal::new(12345, 2))),
         ];
         let mut w = TtcWriter::new();
         write_params(&mut w, &params, 852, 6, true).unwrap();

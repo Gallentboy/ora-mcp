@@ -227,7 +227,8 @@ fn classify_plsql_prefix(sql: &str) -> PrefixKind {
             return PrefixKind::Undecided;
         };
         obj_kw = next;
-    } else if obj_kw.eq_ignore_ascii_case("EDITIONABLE")
+    }
+    if obj_kw.eq_ignore_ascii_case("EDITIONABLE")
         || obj_kw.eq_ignore_ascii_case("NONEDITIONABLE")
     {
         let Some(next) = words.next() else {
@@ -395,6 +396,14 @@ mod tests {
         );
         assert_eq!(
             classify_plsql_prefix("CREATE\u{3000}OR\u{3000}REPLACE\u{3000}FUNCTION f RETURN NUMBER"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE OR REPLACE EDITIONABLE PROCEDURE p IS BEGIN NULL; END;"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE OR REPLACE NONEDITIONABLE PACKAGE pkg IS END;"),
             PrefixKind::PlSql
         );
     }

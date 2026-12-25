@@ -430,6 +430,7 @@ pub async fn read_row(
     bit_vector: &[bool],
 ) -> Result<crate::queryable::Row> {
     let mut row_values = Vec::with_capacity(columns.len());
+    let mut cell_buf = Vec::new();
     for (i, col) in columns.iter().enumerate() {
         let present = bit_vector.get(i).copied().unwrap_or(true);
         if !present {
@@ -439,10 +440,13 @@ pub async fn read_row(
         let val = match col.data_type {
             TnsType::Clob => read_lob_inline(conn, true).await?,
             TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false).await?,
-            _ => match conn.read_clr().await? {
-                None => OracleValue::Null,
-                Some(b) => decode_cell(&col.data_type, &b, col.charset_id),
-            },
+            _ => {
+                if conn.read_clr_into(&mut cell_buf).await? {
+                    decode_cell(&col.data_type, &cell_buf, col.charset_id)
+                } else {
+                    OracleValue::Null
+                }
+            }
         };
         // LONG 族（8/24/94）单元格后跟两个压缩 int4（go-ora case 7 尾段）
         if matches!(
