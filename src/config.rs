@@ -46,7 +46,6 @@ impl ConnectionDef {
 }
 
 /// 连接名 -> 密码环境变量后缀（如 `hr-dev` -> `HR_DEV`）。
-#[inline]
 pub(crate) fn env_suffix(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
@@ -144,7 +143,6 @@ impl ConnectionBook {
         bincode::deserialize(&payload).map_err(|e| format!("deserialize: {e}"))
     }
 
-    #[inline]
     fn empty_at(path: &Path) -> Self {
         Self {
             path: Some(path.to_path_buf()),

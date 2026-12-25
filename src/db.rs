@@ -31,7 +31,6 @@ const WIRE_RETRY_ATTEMPTS: usize = 3;
 /// 开销为一次协议往返。可用环境变量 ORA_MCP_HEARTBEAT_SECS 覆盖（下限 5s）。
 const HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
-#[inline]
 fn heartbeat_interval() -> std::time::Duration {
     let secs = std::env::var("ORA_MCP_HEARTBEAT_SECS")
         .or_else(|_| std::env::var("SQLCL_MCP_HEARTBEAT_SECS"))
@@ -40,6 +39,34 @@ fn heartbeat_interval() -> std::time::Duration {
         .filter(|s| *s >= 5)
         .unwrap_or(HEARTBEAT_INTERVAL_SECS);
     std::time::Duration::from_secs(secs)
+}
+
+/// 事务连接借用守卫：除非调用方显式取出并放回 `tx_conn`，
+/// 否则在 drop（超时/断线/取消/panic）时销毁连接并将 `in_tx_flag` 置 `false`。
+struct TxConnDropGuard<'a> {
+    conn: Option<deadpool::managed::Object<ConnManager>>,
+    in_tx_flag: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for TxConnDropGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _raw = deadpool::managed::Object::take(conn);
+            self.in_tx_flag
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// 提交/回滚阶段取消守卫：仅在返回 `Ok(())` 后 disarm，否则销毁连接避免脏事务回池。
+struct DiscardConnDropGuard(Option<deadpool::managed::Object<ConnManager>>);
+
+impl Drop for DiscardConnDropGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            let _raw = deadpool::managed::Object::take(conn);
+        }
+    }
 }
 
 /// deadpool 管理器：建连 + ping 回收。
@@ -174,10 +201,10 @@ impl Db {
         Ok(())
     }
 
-    /// 提交当前显式事务并归还连接至池；若提交失败则直接销毁连接，避免脏事务回池。
+    /// 提交当前显式事务并归还连接至池；若提交失败或取消则直接销毁连接，避免脏事务回池。
     pub async fn commit_tx(&self) -> Result<(), DbError> {
         let mut guard = self.tx_conn.lock().await;
-        let Some(mut conn) = guard.take() else {
+        let Some(conn) = guard.take() else {
             self.in_tx_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             return Err(DbError::Sql(
@@ -186,17 +213,18 @@ impl Db {
         };
         self.in_tx_flag
             .store(false, std::sync::atomic::Ordering::Release);
-        if let Err(e) = conn.commit().await {
-            let _raw = deadpool::managed::Object::take(conn);
-            return Err(db_error_from(e));
+        let mut discard = DiscardConnDropGuard(Some(conn));
+        if let Some(conn_ref) = discard.0.as_mut() {
+            conn_ref.commit().await.map_err(db_error_from)?;
         }
+        let _ok_conn = discard.0.take();
         Ok(())
     }
 
-    /// 回滚当前显式事务并归还连接至池；若回滚失败则直接销毁连接，避免脏事务回池。
+    /// 回滚当前显式事务并归还连接至池；若回滚失败或取消则直接销毁连接，避免脏事务回池。
     pub async fn rollback_tx(&self) -> Result<(), DbError> {
         let mut guard = self.tx_conn.lock().await;
-        let Some(mut conn) = guard.take() else {
+        let Some(conn) = guard.take() else {
             self.in_tx_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             return Err(DbError::Sql(
@@ -205,10 +233,11 @@ impl Db {
         };
         self.in_tx_flag
             .store(false, std::sync::atomic::Ordering::Release);
-        if let Err(e) = conn.rollback().await {
-            let _raw = deadpool::managed::Object::take(conn);
-            return Err(db_error_from(e));
+        let mut discard = DiscardConnDropGuard(Some(conn));
+        if let Some(conn_ref) = discard.0.as_mut() {
+            conn_ref.rollback().await.map_err(db_error_from)?;
         }
+        let _ok_conn = discard.0.take();
         Ok(())
     }
 
@@ -318,20 +347,6 @@ impl Db {
             if self.in_tx() {
                 let mut guard = self.tx_conn.lock().await;
                 if let Some(conn) = guard.take() {
-                    struct TxConnDropGuard<'a> {
-                        conn: Option<deadpool::managed::Object<ConnManager>>,
-                        in_tx_flag: &'a std::sync::atomic::AtomicBool,
-                    }
-                    impl Drop for TxConnDropGuard<'_> {
-                        fn drop(&mut self) {
-                            if let Some(conn) = self.conn.take() {
-                                let _raw = deadpool::managed::Object::take(conn);
-                                self.in_tx_flag
-                                    .store(false, std::sync::atomic::Ordering::Release);
-                            }
-                        }
-                    }
-
                     let mut tx_guard = TxConnDropGuard {
                         conn: Some(conn),
                         in_tx_flag: &self.in_tx_flag,
@@ -412,22 +427,25 @@ impl Db {
         let want_output = capture_output && is_plsql;
 
         // 若处于显式事务中：在事务专属连接上执行且不自动提交，也不做断线重试；
-        // 若遇传输层断线则销毁死连接并重置 in_tx_flag。
+        // 若遇传输层断线、取消或 panic，由 TxConnDropGuard 销毁连接并重置 in_tx_flag。
         {
             let mut guard = self.tx_conn.lock().await;
-            if let Some(mut conn) = guard.take() {
+            if let Some(conn) = guard.take() {
+                let mut tx_guard = TxConnDropGuard {
+                    conn: Some(conn),
+                    in_tx_flag: &self.in_tx_flag,
+                };
+                let Some(conn_ref) = tx_guard.conn.as_mut() else {
+                    return Err(DbError::Sql("transaction connection unavailable".into()));
+                };
                 if want_output {
-                    let _ = conn.exec("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;").await;
+                    let _ = conn_ref.exec("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;").await;
                 }
-                let mut rs = match conn.query(sql).await {
+                let mut rs = match conn_ref.query(sql).await {
                     Ok(rs) => rs,
                     Err(e) => {
-                        if is_broken_wire(&e) {
-                            let _raw = deadpool::managed::Object::take(conn);
-                            self.in_tx_flag
-                                .store(false, std::sync::atomic::Ordering::Release);
-                        } else {
-                            *guard = Some(conn);
+                        if !is_broken_wire(&e) {
+                            *guard = tx_guard.conn.take();
                         }
                         return Err(db_error_from(e));
                     }
@@ -440,11 +458,11 @@ impl Db {
                 };
                 let _ = rs.close().await;
                 let dbms_output = if want_output {
-                    drain_dbms_output(&mut conn, 500).await
+                    drain_dbms_output(conn_ref, 500).await
                 } else {
                     Vec::new()
                 };
-                *guard = Some(conn);
+                *guard = tx_guard.conn.take();
                 drop(guard);
                 if let Some(unit_name) = extract_program_unit_name(sql) {
                     let errors = self.fetch_user_errors(&unit_name).await?;
@@ -697,12 +715,12 @@ impl Db {
                 ],
             ),
         };
-        // 只读查询：断线自动换连接重试（绑定参数每次尝试克隆，开销可忽略）
+        // 只读查询：断线自动换连接重试（借用参数切片，零克隆）
         let ddl = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
-                    let mut rs = conn.query_with_params(&sql, params.clone()).await?;
+                    let mut rs = conn.query_with_params_ref(&sql, &params).await?;
                     let ddl = rs
                         .next_row()
                         .await?
@@ -775,9 +793,9 @@ impl Db {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
                     let mut rs = conn
-                        .query_with_params(
+                        .query_with_params_ref(
                             "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, NULL, :2))",
-                            params.clone(),
+                            &params,
                         )
                         .await?;
                     let mut lines = Vec::new();
@@ -1171,20 +1189,23 @@ impl Db {
     ) -> Result<QueryResult, DbError> {
         {
             let mut guard = self.tx_conn.lock().await;
-            if let Some(mut conn) = guard.take() {
-                let res = run_query_on_conn(&mut conn, sql, &params, max_rows).await;
+            if let Some(conn) = guard.take() {
+                let mut tx_guard = TxConnDropGuard {
+                    conn: Some(conn),
+                    in_tx_flag: &self.in_tx_flag,
+                };
+                let Some(conn_ref) = tx_guard.conn.as_mut() else {
+                    return Err(DbError::Sql("transaction connection unavailable".into()));
+                };
+                let res = run_query_on_conn(conn_ref, sql, &params, max_rows).await;
                 match res {
                     Ok(qr) => {
-                        *guard = Some(conn);
+                        *guard = tx_guard.conn.take();
                         return Ok(qr);
                     }
                     Err(e) => {
-                        if is_broken_wire(&e) {
-                            let _raw = deadpool::managed::Object::take(conn);
-                            self.in_tx_flag
-                                .store(false, std::sync::atomic::Ordering::Release);
-                        } else {
-                            *guard = Some(conn);
+                        if !is_broken_wire(&e) {
+                            *guard = tx_guard.conn.take();
                         }
                         return Err(db_error_from(e));
                     }
@@ -1530,7 +1551,6 @@ fn validate_lob_where_clause(cond: &str) -> Result<(), DbError> {
 /// 驱动错误 → 用户可读文本。
 /// 服务器错误走中文码表（19c 全量译文，缺消息文件形态重组为可读文案）；
 /// 其余（网络/协议/监听器拒绝串）嗅探 ORA-xxxxx 接码表，无码原样透传。
-#[inline]
 fn driver_err_text(e: ora_async::Error) -> String {
     match e {
         ora_async::Error::Server(oe) => crate::ora_errors::server_text(oe.code, &oe.message),
@@ -1776,9 +1796,26 @@ async fn drain_implicit_results(
     rows
 }
 
+fn parse_dbms_output_line(outputs: Vec<ora_async::OracleValue>) -> Option<String> {
+    use ora_async::OracleValue;
+    let status = match outputs.get(1) {
+        Some(OracleValue::Int(i)) => *i,
+        Some(OracleValue::Number(d)) if d.is_zero() => 0,
+        _ => 1,
+    };
+    if status != 0 {
+        return None;
+    }
+    Some(match outputs.into_iter().next() {
+        Some(OracleValue::Text(s)) => s,
+        Some(OracleValue::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    })
+}
+
 /// 循环调用 `DBMS_OUTPUT.GET_LINE(:1, :2)` 读取缓冲行，出错优雅停止不阻断主语句结果。
 async fn drain_dbms_output(conn: &mut ora_async::Conn, max_lines: usize) -> Vec<String> {
-    use ora_async::{BindParam, OracleValue, TnsType};
+    use ora_async::{BindParam, TnsType};
     let params = [
         BindParam::output(TnsType::Varchar, 4000),
         BindParam::output(TnsType::Number, 22),
@@ -1791,18 +1828,8 @@ async fn drain_dbms_output(conn: &mut ora_async::Conn, max_lines: usize) -> Vec<
         else {
             break;
         };
-        let status = match outputs.get(1) {
-            Some(OracleValue::Int(i)) => *i,
-            Some(OracleValue::Number(d)) if d.is_zero() => 0,
-            _ => 1,
-        };
-        if status != 0 {
+        let Some(line) = parse_dbms_output_line(outputs) else {
             break;
-        }
-        let line = match outputs.first() {
-            Some(OracleValue::Text(s)) => s.clone(),
-            Some(OracleValue::Null) | None => String::new(),
-            Some(other) => other.to_string(),
         };
         lines.push(line);
     }
@@ -1831,6 +1858,9 @@ fn value_to_json(v: ora_async::OracleValue) -> Value {
 
 #[inline]
 fn truncate_text(mut s: String) -> String {
+    if s.len() <= CELL_TEXT_MAX {
+        return s;
+    }
     if let Some((byte_idx, _)) = s.char_indices().nth(CELL_TEXT_MAX) {
         s.truncate(byte_idx);
         s.push_str("...[truncated]");
@@ -2060,5 +2090,31 @@ mod tests {
         assert!(validate_lob_where_clause("id = 1 MINUS id = 2").is_err());
         assert!(validate_lob_where_clause("id = 1)").is_err());
         assert!(validate_lob_where_clause("name = 'unclosed").is_err());
+    }
+
+    #[test]
+    fn parse_dbms_output_line_cases() {
+        use ora_async::OracleValue;
+        assert_eq!(
+            parse_dbms_output_line(vec![
+                OracleValue::Text("hello".into()),
+                OracleValue::Int(0),
+            ]),
+            Some("hello".into())
+        );
+        assert_eq!(
+            parse_dbms_output_line(vec![
+                OracleValue::Null,
+                OracleValue::Number(Default::default()),
+            ]),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_dbms_output_line(vec![
+                OracleValue::Text("ignored".into()),
+                OracleValue::Int(1),
+            ]),
+            None
+        );
     }
 }

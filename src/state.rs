@@ -77,7 +77,6 @@ impl AppState {
         self.book.read().unwrap_or_else(|e| e.into_inner()).list(filter)
     }
 
-    #[inline]
     pub fn get_connection(&self, name: &str) -> Option<(String, ConnectionDef)> {
         let book = self.book.read().unwrap_or_else(|e| e.into_inner());
         book.get(name)

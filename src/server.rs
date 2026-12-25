@@ -1092,12 +1092,10 @@ fn text_result(v: serde_json::Value) -> CallToolResult {
 }
 
 fn query_result_json(r: &crate::db::QueryResult) -> CallToolResult {
-    text_result(json!({
-        "columns": r.columns,
-        "rows": r.rows,
-        "row_count": r.row_count,
-        "truncated": r.truncated,
-    }))
+    let text = serde_json::to_string(r).unwrap_or_else(|e| {
+        json!({ "error": format!("serialize query result: {e}") }).to_string()
+    });
+    CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)])
 }
 
 /// 惰性单行流式格式化包装器（零堆分配，避免在非目标日志级别下提前分配 String）：

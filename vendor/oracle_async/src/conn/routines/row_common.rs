@@ -332,8 +332,6 @@ pub async fn read_bitvector(conn: &mut Conn, column_count: usize) -> Result<Vec<
 }
 
 /// 单元格 CLR 字节 → 强类型值（文本按列字符集解码：852=GBK 等）。
-/// 逐单元格调用，内联收益明确（与 engines 的单元格辅助同一口径）。
-#[inline]
 pub fn decode_cell(tns: &TnsType, b: &[u8], charset_id: u32) -> OracleValue {
     match tns {
         TnsType::Number => match decode_number_to_decimal(b) {

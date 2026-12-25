@@ -115,7 +115,7 @@ impl BindParam {
     fn encode_value(&self, charset_id: u32) -> Result<Vec<u8>> {
         Ok(match &self.value {
             BindValue::Null => Vec::new(),
-            BindValue::Text(s) => crate::proto::charset::encode(s, charset_id),
+            BindValue::Text(s) => crate::proto::charset::encode(s, charset_id).into_owned(),
             BindValue::Int(v) => encode_i64_to_number(*v),
             BindValue::Float(v) => encode_f64_to_number(*v)?,
             BindValue::Number(d) => encode_decimal_to_number(d)?,

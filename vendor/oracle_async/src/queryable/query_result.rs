@@ -40,14 +40,17 @@ impl<'a> QueryResult<'a> {
         }
     }
 
+    #[inline]
     pub fn columns(&self) -> &[ColumnMeta] {
         &self.columns
     }
 
+    #[inline]
     pub fn rows_affected(&self) -> u64 {
         self.rows_affected
     }
 
+    #[inline]
     pub fn cursor_id(&self) -> u16 {
         self.cursor_id
     }

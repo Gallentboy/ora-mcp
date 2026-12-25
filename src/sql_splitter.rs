@@ -276,22 +276,15 @@ fn sql_prefix_words(sql: &str) -> impl Iterator<Item = &str> {
             return None;
         }
         let bytes = rem.as_bytes();
-        let mut end = bytes.len();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b.is_ascii_whitespace()
-                || (b == b'/' && bytes.get(i + 1) == Some(&b'*'))
-                || (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
+        let mut end = rem.len();
+        for (i, ch) in rem.char_indices() {
+            if ch.is_whitespace()
+                || (ch == '/' && bytes.get(i + 1) == Some(&b'*'))
+                || (ch == '-' && bytes.get(i + 1) == Some(&b'-'))
             {
                 end = i;
                 break;
             }
-        }
-        if end == 0 {
-            // 理论上前面的 loop 已跳过注释与空白；兜底防止非 ASCII 空白死循环
-            let next_end = rem.find(|c: char| c.is_whitespace()).unwrap_or(rem.len());
-            let word = &rem[..next_end];
-            rem = &rem[next_end..];
-            return Some(word);
         }
         let word = &rem[..end];
         rem = &rem[end..];
@@ -394,6 +387,14 @@ mod tests {
         );
         assert_eq!(
             classify_plsql_prefix("DECLARE/*c*/\nx NUMBER; BEGIN NULL; END;"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE\u{00A0}PROCEDURE p IS BEGIN NULL; END;"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE\u{3000}OR\u{3000}REPLACE\u{3000}FUNCTION f RETURN NUMBER"),
             PrefixKind::PlSql
         );
     }

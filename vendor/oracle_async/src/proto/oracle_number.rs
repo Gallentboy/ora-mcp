@@ -47,6 +47,9 @@ fn decode_raw_digits(b: &[u8], positive: bool, out: &mut [i8]) -> usize {
         } else {
             b.len().saturating_sub(1)
         };
+        if actual_len == 0 {
+            return 0;
+        }
         out[0] = (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8;
         for (dst, &byte) in out[1..].iter_mut().zip(&b[1..actual_len]) {
             *dst = (101u8.wrapping_sub(byte)) as i8;
@@ -82,6 +85,9 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
         &heap_data[..len]
     };
 
+    if data.len() < 2 {
+        return Err(Error::Decode("truncated Oracle number bytes".into()));
+    }
     let mut exponent = data[0] as i32;
     let real_data_len = data.len() - 1;
     let k = exponent - (real_data_len as i32 - 1);
@@ -442,5 +448,11 @@ mod encode_tests {
         assert_eq!(decode_number(&[255, 101]).unwrap(), "Infinity");
         assert_eq!(decode_number(&[0]).unwrap(), "-Infinity");
         assert_eq!(decode_number(&[128]).unwrap(), "0");
+    }
+
+    #[test]
+    fn decode_number_rejects_truncated_one_byte() {
+        assert!(decode_number(&[129]).is_err());
+        assert!(decode_number(&[1]).is_err());
     }
 }

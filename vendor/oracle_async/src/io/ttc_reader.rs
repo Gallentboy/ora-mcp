@@ -7,6 +7,7 @@ pub struct TtcReader<'a> {
 }
 
 impl<'a> TtcReader<'a> {
+    #[inline]
     pub fn new(buf: &'a mut BytesMut) -> Self {
         Self {
             buf,
@@ -129,9 +130,8 @@ impl<'a> TtcReader<'a> {
                         self.buf.remaining()
                     )));
                 }
-                let old_len = temp.len();
-                temp.resize(old_len + chunk_size, 0);
-                self.buf.copy_to_slice(&mut temp[old_len..]);
+                temp.extend_from_slice(&self.buf[..chunk_size]);
+                self.buf.advance(chunk_size);
             }
             Ok(Some(temp))
         } else {
@@ -218,5 +218,36 @@ mod tests {
         assert_eq!(r.get_int64(4, true, true).unwrap(), -256);
         assert_eq!(r.get_int64(4, true, true).unwrap(), 0);
         assert!(r.get_int64(2, false, true).is_err());
+    }
+
+    #[test]
+    fn test_get_clr_big_chunks_and_boundaries() {
+        let mut buf = BytesMut::new();
+        // small multi-chunk: 254 bytes + 1 byte + terminator 0
+        buf.extend_from_slice(&[0xFE, 254]);
+        buf.extend_from_slice(&vec![0xAB; 254]);
+        buf.extend_from_slice(&[1, 0xCD, 0]);
+        let mut r = TtcReader::new(&mut buf);
+        let out = r.get_clr().unwrap().unwrap();
+        assert_eq!(out.len(), 255);
+        assert!(out[..254].iter().all(|&b| b == 0xAB));
+        assert_eq!(out[254], 0xCD);
+
+        // big multi-chunk (use_big_clr_chunks = true): 256 bytes + 1024 bytes + terminator 0
+        let mut buf2 = BytesMut::new();
+        buf2.extend_from_slice(&[0xFE]);
+        // compressed BE 256 = [0x02, 0x01, 0x00]
+        buf2.extend_from_slice(&[0x02, 0x01, 0x00]);
+        buf2.extend_from_slice(&vec![0x11; 256]);
+        // compressed BE 1024 = [0x02, 0x04, 0x00]
+        buf2.extend_from_slice(&[0x02, 0x04, 0x00]);
+        buf2.extend_from_slice(&vec![0x22; 1024]);
+        buf2.extend_from_slice(&[0x00]);
+        let mut r2 = TtcReader::new(&mut buf2);
+        r2.use_big_clr_chunks = true;
+        let out2 = r2.get_clr().unwrap().unwrap();
+        assert_eq!(out2.len(), 1280);
+        assert!(out2[..256].iter().all(|&b| b == 0x11));
+        assert!(out2[256..].iter().all(|&b| b == 0x22));
     }
 }
