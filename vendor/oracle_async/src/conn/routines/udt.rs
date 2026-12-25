@@ -36,15 +36,33 @@ pub struct UdtAttribute {
 impl UdtAttribute {
     /// 属性类型名 → TNS 类型（go-ora 注释声明的可操作集合 + 常见别名）
     pub fn to_tns_type(&self) -> TnsType {
-        let t = self.type_name.to_uppercase();
-        match t.as_str() {
-            "NUMBER" | "INTEGER" | "INT" | "DECIMAL" | "NUMERIC" | "FLOAT" => TnsType::Number,
-            "VARCHAR2" | "VARCHAR" | "NVARCHAR2" | "CHAR" | "NCHAR" | "CLOB" => TnsType::Varchar,
-            "DATE" => TnsType::Date,
-            "TIMESTAMP" => TnsType::Timestamp,
-            "TIMESTAMP WITH TIME ZONE" => TnsType::TimestampTz,
-            "RAW" => TnsType::Raw,
-            _ => TnsType::Varchar, // 嵌套 UDT/未知：按文本兜底（原始字节 lossy）
+        let t = self.type_name.as_str();
+        if t.eq_ignore_ascii_case("NUMBER")
+            || t.eq_ignore_ascii_case("INTEGER")
+            || t.eq_ignore_ascii_case("INT")
+            || t.eq_ignore_ascii_case("DECIMAL")
+            || t.eq_ignore_ascii_case("NUMERIC")
+            || t.eq_ignore_ascii_case("FLOAT")
+        {
+            TnsType::Number
+        } else if t.eq_ignore_ascii_case("VARCHAR2")
+            || t.eq_ignore_ascii_case("VARCHAR")
+            || t.eq_ignore_ascii_case("NVARCHAR2")
+            || t.eq_ignore_ascii_case("CHAR")
+            || t.eq_ignore_ascii_case("NCHAR")
+            || t.eq_ignore_ascii_case("CLOB")
+        {
+            TnsType::Varchar
+        } else if t.eq_ignore_ascii_case("DATE") {
+            TnsType::Date
+        } else if t.eq_ignore_ascii_case("TIMESTAMP") {
+            TnsType::Timestamp
+        } else if t.eq_ignore_ascii_case("TIMESTAMP WITH TIME ZONE") {
+            TnsType::TimestampTz
+        } else if t.eq_ignore_ascii_case("RAW") {
+            TnsType::Raw
+        } else {
+            TnsType::Varchar // 嵌套 UDT/未知：按文本兜底（原始字节 lossy）
         }
     }
 }
@@ -105,32 +123,28 @@ pub async fn read_udt_value(
 ) -> Result<OracleValue> {
     // DLC(toid)
     conn.skip_dlc().await?;
+    use bytes::Buf as _;
     // 3 个零字节
     conn.ensure_in_buffer(3).await?;
-    {
-        let mut r = crate::io::TtcReader::new(&mut conn.in_buffer);
-        let _ = r.get_bytes(3)?;
-    }
+    conn.in_buffer.advance(3);
     // size（对象为空则 NULL）
     let size = conn.read_ci(4).await? as usize;
     // 0x01 0x01
     conn.ensure_in_buffer(2).await?;
-    {
-        let mut r = crate::io::TtcReader::new(&mut conn.in_buffer);
-        let _ = r.get_bytes(2)?;
-    }
+    conn.in_buffer.advance(2);
     if size == 0 {
         // 0x81 0x01 尾巴
         conn.ensure_in_buffer(2).await?;
-        {
-            let mut r = crate::io::TtcReader::new(&mut conn.in_buffer);
-            let _ = r.get_bytes(2)?;
-        }
+        conn.in_buffer.advance(2);
         return Ok(OracleValue::Null);
     }
 
-    let mut parts: Vec<String> = Vec::with_capacity(attrs.len());
-    for attr in attrs {
+    use std::fmt::Write as _;
+    let mut out = String::from("{");
+    for (idx, attr) in attrs.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
         // 属性值：固定长度 CLR（go-ora GetFixedClr，按声明的 max_len 读）
         let tns = attr.to_tns_type();
         let max_len = if attr.length > 0 { attr.length } else { 4000 };
@@ -152,14 +166,17 @@ pub async fn read_udt_value(
             let n = r.get_byte()? as usize;
             Some(r.get_bytes(n)?)
         };
-        let value = match raw {
-            None => "NULL".to_string(),
-            Some(b) => super::row_common::decode_cell(&tns, &b, conn.server_charset as u32)
-                .to_string(),
-        };
-        parts.push(format!("{}: {}", attr.name, value));
+        let _ = write!(out, "{}: ", attr.name);
+        match raw {
+            None => out.push_str("NULL"),
+            Some(b) => {
+                let decoded = super::row_common::decode_cell(&tns, &b, conn.server_charset as u32);
+                let _ = write!(out, "{decoded}");
+            }
+        }
     }
-    Ok(OracleValue::Text(format!("{{{}}}", parts.join(", "))))
+    out.push('}');
+    Ok(OracleValue::Text(out))
 }
 
 /// 构造属性列元数据（供需要 ColumnMeta 的调用方使用）

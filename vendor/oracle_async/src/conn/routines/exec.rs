@@ -221,8 +221,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         conn.send_request(writer).await?;
 
         // Read response stream
-        let mut columns: Vec<ColumnMeta> = Vec::new();
-        let mut cols_arc: Option<Arc<Vec<ColumnMeta>>> = None;
+        let mut columns: Arc<Vec<ColumnMeta>> = Arc::new(Vec::new());
         let mut cell_buf: Vec<u8> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         let mut has_more_rows = true;
@@ -231,13 +230,16 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         let mut implicit: Vec<ImplicitCursor> = Vec::new();
         // Msg 8 的前两个 int4 = 快照 SCN（LOB 预取轮的 al8i4[5]/[6] 需回放）
         let mut scn: [u64; 2] = [0; 2];
-        // 出参（OUT/INOUT）回读值，下标与 params 对齐
+        // 出参（OUT/INOUT）回读值，下标与 params 对齐（仅存在出参时分配）
         let has_output_params = self
             .params
             .iter()
             .any(|p| p.direction != super::bind::Direction::Input);
-        let mut output_values: Vec<crate::queryable::OracleValue> =
-            vec![crate::queryable::OracleValue::Null; self.params.len()];
+        let mut output_values: Vec<crate::queryable::OracleValue> = if has_output_params {
+            vec![crate::queryable::OracleValue::Null; self.params.len()]
+        } else {
+            Vec::new()
+        };
 
         let (mut cursor_id, rows_affected);
         loop {
@@ -246,8 +248,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             match msg {
                 16 => {
                     // 列描述（共享解析件；row_common 内为 ParameterInfo.load 移植）
-                    columns = super::row_common::read_describe(conn).await?;
-                    cols_arc = None;
+                    columns = Arc::new(super::row_common::read_describe(conn).await?);
                     if log::log_enabled!(log::Level::Debug) {
                         debug!("Describe returned {} columns: {:?}", columns.len(), columns.iter().map(|c| &c.name).collect::<Vec<_>>());
                     }
@@ -287,11 +288,10 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         continue;
                     }
                     // Row data row arrival
-                    let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
                     let prev_row = rows.last().map(Row::values);
                     let row = super::row_common::read_row(
                         conn,
-                        shared_cols,
+                        &columns,
                         &bit_vector,
                         prev_row,
                         &mut cell_buf,
@@ -416,7 +416,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         // 含 LOB 列的 SELECT：轮1（define=false）不带行数据，需以 exeOp=0x8050
         // （不 parse 不 execute + define）重发，LOB 列改写为 LONG 形态后行数据
         // 以分块 CLR 内联返回。真机 11g 实测（TO_CLOB/GET_DDL）。
-        if self.is_select
+        if stmt_type == StmtType::Select
             && columns
                 .iter()
                 .any(|c| matches!(c.data_type, TnsType::Clob | TnsType::Blob | TnsType::BFile))
@@ -433,7 +433,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             let fetch_count = (0x20000usize / max_row_size.max(1)) + 1;
 
             // 列改写（go-ora writeDefine）：CLOB→LongVarChar、BLOB/BFILE→LongRaw
-            for c in &mut columns {
+            for c in Arc::make_mut(&mut columns) {
                 match c.data_type {
                     TnsType::Clob => {
                         c.data_type = TnsType::LongVarChar;
@@ -499,7 +499,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                 w.put_uint(v, 4, true, true);
             }
             // define 列定义体（ParameterInfo.write）
-            for c in &columns {
+            for c in columns.iter() {
                 // type, flag=3, prec=0, scale=0, maxlen, mnoae=0, cont=0,
                 // toid=0, version=0, charsetId, charsetForm, maxcharlen=0
                 w.put_byte(u8::from(c.data_type));
@@ -523,7 +523,6 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             conn.send_writer(w).await?;
 
             // 第二轮响应：行数据（LOB 已是 LONG 形态的内联 CLR）直至 Summary
-            cols_arc = None;
             rows.clear();
             last_row.clear();
             has_more_rows = true;
@@ -538,11 +537,10 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         bit_vector = super::row_common::read_bitvector(conn, columns.len()).await?;
                     }
                     7 => {
-                        let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
                         let prev_row = rows.last().map(Row::values);
                         let row = super::row_common::read_row(
                             conn,
-                            shared_cols,
+                            &columns,
                             &bit_vector,
                             prev_row,
                             &mut cell_buf,
@@ -595,6 +593,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                                 code: s.ret_code,
                                 message: msg_str,
                             }));
+                        } else {
+                            cursor_id = s.cursor_id;
                         }
                         break;
                     }
@@ -618,7 +618,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         }
 
         Ok(ExecResponse {
-            columns: cols_arc.unwrap_or_else(|| Arc::new(columns)),
+            columns,
             rows,
             rows_affected,
             cursor_id,

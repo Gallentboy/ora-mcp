@@ -21,6 +21,7 @@ pub enum PacketType {
 
 impl TryFrom<u8> for PacketType {
     type Error = Error;
+    #[inline]
     fn try_from(v: u8) -> Result<Self> {
         match v {
             1 => Ok(PacketType::Connect),

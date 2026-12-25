@@ -268,8 +268,9 @@ pub async fn read_ref_cursor(conn: &mut Conn) -> Result<(Arc<Vec<ColumnMeta>>, u
     let mut columns = Vec::with_capacity(col_count);
     if col_count > 0 {
         let _ = conn.get_byte().await?;
+        let mut name_buf = Vec::new();
         for _ in 0..col_count {
-            columns.push(read_column_meta(conn).await?);
+            columns.push(read_column_meta_with_buf(conn, &mut name_buf).await?);
         }
     }
     conn.skip_dlc().await?;
@@ -315,8 +316,9 @@ pub async fn read_describe(conn: &mut Conn) -> Result<Vec<ColumnMeta>> {
     };
 
     let mut columns = Vec::with_capacity(col_count);
+    let mut name_buf = Vec::new();
     for _ in 0..col_count {
-        columns.push(read_column_meta(conn).await?);
+        columns.push(read_column_meta_with_buf(conn, &mut name_buf).await?);
     }
 
     // 尾段：一个 DLC + TTC>=3 两个 int(4) + TTC>=4 两个 int(4) + TTC>=5 一个 DLC
@@ -338,6 +340,11 @@ pub async fn read_describe(conn: &mut Conn) -> Result<Vec<ColumnMeta>> {
 /// 单列元数据（go-ora ParameterInfo.load 的 TTC v6 形态逐字段）。
 /// describe（Msg 16）与隐式游标（Msg 27）共用。
 pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
+    let mut name_buf = Vec::new();
+    read_column_meta_with_buf(conn, &mut name_buf).await
+}
+
+async fn read_column_meta_with_buf(conn: &mut Conn, name_buf: &mut Vec<u8>) -> Result<ColumnMeta> {
     conn.ensure_in_buffer(3).await?;
     let (data_type_byte, tns, mut precision) = {
         let mut r = TtcReader::new(&mut conn.in_buffer);
@@ -369,8 +376,11 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
     // TTC<8 无 oaccollid
     let _allow_null = conn.get_byte().await?;
     let _v7_name_len = conn.get_byte().await?; // v7 名称长度（弃）
-    let name_bytes = conn.read_dlc().await?.unwrap_or_default();
-    let col_name = charset::decode(&name_bytes, conn.server_charset as u32);
+    let col_name = if conn.read_dlc_into(name_buf).await? {
+        charset::decode(name_buf, conn.server_charset as u32)
+    } else {
+        String::new()
+    };
     conn.skip_dlc().await?;
     conn.skip_dlc().await?;
     // TTC>=3：一个压缩 int(2)；TTC>=6：uds_flags 压缩 int(4)

@@ -113,8 +113,6 @@ impl Conn {
         }
 
         // Stage 6: NLS 会话参数（go-ora 同口径：失败不阻断）。
-        // 注：出参路径在 11g 真机上尚未跑通（见 AGENTS.md 已知边界），
-        // 失败时静默跳过，不影响连接与后续查询。
         let _ = routines::nls::LoadNlsRoutine::new().call(&mut conn).await;
 
         info!(
@@ -288,10 +286,35 @@ impl Conn {
         Ok(())
     }
 
+    /// Write owned DATA packet payload without extra copy when single-segment.
+    pub async fn write_data_buf(&mut self, mut payload: BytesMut) -> Result<()> {
+        let sdu = self.stream.codec().sdu as usize;
+        let segment_len = sdu.saturating_sub(64).max(512);
+
+        if payload.len() <= segment_len {
+            let pkt = RawPacket {
+                packet_type: PacketType::Data,
+                flag: 0,
+                payload,
+            };
+            self.write_packet(pkt).await?;
+        } else {
+            while !payload.is_empty() {
+                let take = payload.len().min(segment_len);
+                let pkt = RawPacket {
+                    packet_type: PacketType::Data,
+                    flag: 0,
+                    payload: payload.split_to(take),
+                };
+                self.write_packet(pkt).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Flush and send accumulated writer buffer as DATA packet(s).
     pub async fn send_writer(&mut self, writer: TtcWriter) -> Result<()> {
-        let bytes = writer.freeze();
-        self.write_data(&bytes).await
+        self.write_data_buf(writer.freeze()).await
     }
 
     /// 发起新请求（v2 每命令 ResetBuffer 的读侧对位）：先清空输入残留再发送。
@@ -319,7 +342,13 @@ impl Conn {
             let pkt = self.read_packet().await?;
             match pkt.packet_type {
                 PacketType::Data => {
-                    self.in_buffer.extend_from_slice(&pkt.payload);
+                    if self.in_buffer.is_empty()
+                        && pkt.payload.capacity() >= self.in_buffer.capacity()
+                    {
+                        self.in_buffer = pkt.payload;
+                    } else {
+                        self.in_buffer.extend_from_slice(&pkt.payload);
+                    }
                 }
                 PacketType::Refuse => {
                     return Err(parse_refuse_error(&pkt));
@@ -409,6 +438,19 @@ impl Conn {
         Ok(None)
     }
 
+    /// 动态读取 DLC 到调用方复用的缓冲区 `out`（返回是否非 NULL）。
+    pub async fn read_dlc_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        let length = self.read_ci(4).await? as usize;
+        if length > 0 && self.read_clr_into(out).await? {
+            if out.len() > length {
+                out.truncate(length);
+            }
+            return Ok(true);
+        }
+        out.clear();
+        Ok(false)
+    }
+
     /// 跳过 CLR 字节流（零堆分配，语义与 `read_clr` 一致）。
     pub async fn skip_clr(&mut self) -> Result<()> {
         self.ensure_in_buffer(1).await?;
@@ -471,7 +513,7 @@ impl Conn {
 
     /// simpleObject 执行（go-ora simpleObject.exec：`[3, opID, 0]` + 读 4/9）
     async fn simple_object(&mut self, operation_id: u8) -> Result<()> {
-        let mut w = TtcWriter::new();
+        let mut w = TtcWriter::with_capacity(16);
         w.put_bytes(&[3, operation_id, 0]);
         self.send_request(w).await?;
         loop {
@@ -514,7 +556,7 @@ impl Conn {
         if cursor_id == 0 {
             return Ok(());
         }
-        let mut w = TtcWriter::new();
+        let mut w = TtcWriter::with_capacity(32);
         w.put_bytes(&[0x11, 0x69, 0, 1, 1, 1]);
         w.put_uint(cursor_id as u64, 4, true, true);
         w.put_bytes(&[3, 0x93, 0]);

@@ -105,23 +105,28 @@ fn write_substituted_placeholders<'a>(
     &args[used..]
 }
 
+/// 缺消息文件时的兜底格式化（`server_text` 与 `sniff` 共用）。
+fn format_missing_message_file(code: i32, raw: &str, text: Option<OracleErrorText>) -> String {
+    let args = extract_error_arguments(raw);
+    match text {
+        Some(t) => format_error_text(code, &t, &args),
+        None => {
+            let extra = if args.is_empty() {
+                String::new()
+            } else {
+                format!("（相关参数：{}）", args.join("、"))
+            };
+            format!("ORA-{code:05}：详见 Oracle 官方错误文档{extra}")
+        }
+    }
+}
+
 /// 服务器错误（ORA 码 + 原文）→ 展示文案。
 pub(crate) fn server_text(code: i32, raw: &str) -> String {
     let text = oracle_error_text(code);
     // 「缺消息文件」形态：服务器文案本身没有信息量，换成内置中文文案
     if raw.contains("No message file") || raw.contains("not found;") {
-        let args = extract_error_arguments(raw);
-        return match text {
-            Some(t) => format_error_text(code, &t, &args),
-            None => {
-                let extra = if args.is_empty() {
-                    String::new()
-                } else {
-                    format!("（相关参数：{}）", args.join("、"))
-                };
-                format!("ORA-{code:05}：详见 Oracle 官方错误文档{extra}")
-            }
-        };
+        return format_missing_message_file(code, raw, text);
     }
     match text {
         // 服务器原文可读：原文一行 + 中文解释（避免原文已含该中文时重复）
@@ -153,29 +158,36 @@ pub(crate) fn server_text(code: i32, raw: &str) -> String {
 
 /// 无结构化码的错误文本（如监听器拒绝串）→ 嗅探 ORA-xxxxx 接中文码表。
 pub(crate) fn sniff(msg: &str) -> String {
-    if let Some(pos) = msg.find("ORA-") {
+    let mut search_from = 0;
+    let is_missing_file = msg.contains("No message file") || msg.contains("not found;");
+    while let Some(rel) = msg[search_from..].find("ORA-") {
+        let pos = search_from + rel;
         let code_str = &msg[pos + 4..];
         let digit_len = code_str.bytes().take_while(u8::is_ascii_digit).count();
-        if let Ok(code) = code_str[..digit_len].parse::<i32>()
-            && let Some(text) = oracle_error_text(code)
-        {
-            if msg.contains("No message file") || msg.contains("not found;") {
-                let args = extract_error_arguments(msg);
-                return format_error_text(code, &text, &args);
+        if let Ok(code) = code_str[..digit_len].parse::<i32>() {
+            let text = oracle_error_text(code);
+            if is_missing_file {
+                return format_missing_message_file(code, msg, text);
             }
-            let mut out = msg.to_string();
-            out.push_str("\n中文：");
-            out.push_str(text.message);
-            if !text.cause.is_empty() {
-                out.push_str("\n原因：");
-                out.push_str(text.cause);
+            if let Some(text) = text
+                && !msg.contains(text.message)
+            {
+                let mut out = msg.to_string();
+                out.push_str("\n中文：");
+                out.push_str(text.message);
+                if !text.cause.is_empty() {
+                    out.push_str("\n原因：");
+                    out.push_str(text.cause);
+                }
+                if !text.action.is_empty() {
+                    out.push_str("\n处理建议：");
+                    out.push_str(text.action);
+                }
+                return out;
             }
-            if !text.action.is_empty() {
-                out.push_str("\n处理建议：");
-                out.push_str(text.action);
-            }
-            return out;
+            return msg.to_string();
         }
+        search_from = pos + 4;
     }
     msg.to_string()
 }
@@ -392,5 +404,12 @@ mod tests {
         assert!(s2.starts_with("ORA-00904："));
         let s3 = sniff("ORA-00932: Message 932 not found; arguments: [\"CHAR\", \"NUMBER\"]");
         assert!(s3.contains("应为 CHAR，却得到 NUMBER"), "got: {s3}");
+        let s4 = sniff("ORA-99999: Message 99999 not found; arguments: [\"FOO\"]");
+        assert!(s4.contains("ORA-99999：详见 Oracle 官方错误文档"), "got: {s4}");
+        assert!(s4.contains("FOO"), "got: {s4}");
+        let s5 = sniff("prefix ORA-xyz then ORA-00942");
+        assert!(s5.contains("中文："), "got: {s5}");
+        let s6 = sniff(&s);
+        assert_eq!(s6.matches("中文：").count(), 1, "got: {s6}");
     }
 }

@@ -48,6 +48,7 @@ pub enum TnsType {
 }
 
 impl From<u8> for TnsType {
+    #[inline]
     fn from(val: u8) -> Self {
         match val {
             1 => TnsType::NChar,
@@ -95,6 +96,7 @@ impl From<u8> for TnsType {
 }
 
 impl From<TnsType> for u8 {
+    #[inline]
     fn from(t: TnsType) -> Self {
         match t {
             TnsType::NChar => 1,

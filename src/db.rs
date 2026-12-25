@@ -11,8 +11,8 @@
 //! 驱动约束（源自适配报告，以 vendor 源码为准）：
 //! - 连接串仅支持 easy connect（host[:port]/service），不支持 TNS 别名
 //! - `QueryResult` 排他借用连接；截断/出错路径必须显式 `close()`，防 ORA-01000
-//! - 自动提交默认关：DML/PLSQL 成功后在**借出的那条连接上**显式 `commit()`
-//! - OUT 参数在公共 Queryable 层被丢弃 → DBMS_OUTPUT 无法捕获（已知边界）
+//! - 自动提交默认关：DML/PLSQL 无显式事务时在**借出的那条连接上**显式 `commit()`
+//! - OUT 参数经 `exec_with_outputs_ref` 回读（支持 `DBMS_OUTPUT` 捕获）
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleError, RecycleResult};
 use ora_async::Queryable as _;
@@ -103,7 +103,7 @@ pub struct ColumnInfo {
 pub enum ExecOutcome {
     /// CREATE/DROP/ALTER 等 DDL。
     DdlOk,
-    /// INSERT/UPDATE/DELETE/MERGE（已提交）。
+    /// INSERT/UPDATE/DELETE/MERGE（无显式事务时已提交）。
     RowsAffected { count: u64 },
     /// 匿名 PLSQL 块（无显式事务时已提交）。
     /// `capture_output: true` 时尝试经 `DBMS_OUTPUT.GET_LINE` 读取缓冲（最多 500 行）。
@@ -173,8 +173,12 @@ impl Db {
             in_tx_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             supports_sql_bool: false,
         };
-        let banner = db.fetch_banner().await?;
-        db.supports_sql_bool = banner_supports_sql_bool(&banner);
+        let (banner, major) = db.fetch_banner_and_major().await?;
+        db.supports_sql_bool = if major > 0 {
+            major >= 23
+        } else {
+            banner_supports_sql_bool(&banner)
+        };
         spawn_heartbeat(db.pool.clone());
         Ok((db, banner))
     }
@@ -262,26 +266,31 @@ impl Db {
         conn.ping().await.map_err(db_error_from)
     }
 
-    async fn fetch_banner(&self) -> Result<String, DbError> {
-        // 优先复用驱动建连阶段已探测到的 banner，为空时再回退查询 v$version
-        let banner = self
+    async fn fetch_banner_and_major(&self) -> Result<(String, u32), DbError> {
+        // 优先复用驱动建连阶段已探测到的 banner 与二进制版本号，banner 为空时再回退查询 v$version
+        let (banner, major) = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
+                    let major = conn.db_version_major();
                     let cached = conn.db_version_banner();
                     if !cached.is_empty() {
-                        return Ok(Some(cached.to_string()));
+                        return Ok((Some(cached.to_string()), major));
                     }
-                    Ok(conn
+                    let queried = conn
                         .query_first("SELECT banner FROM v$version WHERE ROWNUM = 1")
                         .await
                         .ok()
                         .flatten()
-                        .and_then(|row| row.get::<String>(0).ok()))
+                        .and_then(|row| row.get::<String>(0).ok());
+                    Ok((queried, major))
                 })
             })
             .await?;
-        Ok(banner.unwrap_or_else(|| "unknown (no v$ privileges or non-CDB)".to_string()))
+        Ok((
+            banner.unwrap_or_else(|| "unknown (no v$ privileges or non-CDB)".to_string()),
+            major,
+        ))
     }
 
     /// 从池里借一条连接（deadpool Object，drop 归还 + ping 回收）。
@@ -473,8 +482,8 @@ impl Db {
                 };
                 *guard = tx_guard.conn.take();
                 drop(guard);
-                if let Some(unit_name) = extract_program_unit_name(sql) {
-                    let errors = self.fetch_user_errors(&unit_name).await?;
+                if let Some(unit) = extract_program_unit_name(sql) {
+                    let errors = self.fetch_object_errors(&unit).await?;
                     if !errors.is_empty() {
                         return Err(DbError::Compile(errors));
                     }
@@ -528,9 +537,9 @@ impl Db {
             }
         };
 
-        // CREATE OR REPLACE 程序单元：精准检查当前编译对象的 USER_ERRORS 状态
-        if let Some(unit_name) = extract_program_unit_name(sql) {
-            let errors = self.fetch_user_errors(&unit_name).await?;
+        // CREATE OR REPLACE 程序单元：精准检查当前编译对象的 USER_ERRORS/ALL_ERRORS 状态
+        if let Some(unit) = extract_program_unit_name(sql) {
+            let errors = self.fetch_object_errors(&unit).await?;
             if !errors.is_empty() {
                 return Err(DbError::Compile(errors));
             }
@@ -987,7 +996,7 @@ impl Db {
         max_rows: usize,
     ) -> Result<QueryResult, DbError> {
         use ora_async::{BindParam, BindValue};
-        let pattern = format!("%{}%", keyword.to_ascii_uppercase());
+        let pattern = format!("%{}%", keyword.to_uppercase());
         let own = owner
             .map(|o| o.trim().to_ascii_uppercase())
             .filter(|o| !o.is_empty());
@@ -1465,8 +1474,8 @@ fn is_valid_ident(s: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
+    first.is_alphabetic()
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
 }
 
 /// 校验 `read_lob_chunk` 的 `where_clause`，在单遍扫描中跳过单引号字符串字面量，
@@ -1631,7 +1640,7 @@ fn first_word(sql: &str) -> &str {
     &s[..end]
 }
 
-/// 迭代跳过空白、注释与 `<<label>>` 的 SQL 词切片（零分配）。
+/// 迭代跳过空白、注释与 `<<label>>` 的 SQL 词切片（零分配，感知双引号标识符）。
 fn sql_header_words(mut rem: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         loop {
@@ -1645,6 +1654,8 @@ fn sql_header_words(mut rem: &str) -> impl Iterator<Item = &str> {
                     break;
                 };
                 rem = tail;
+            } else if let Some(rest) = rem.strip_prefix('(') {
+                rem = rest;
             } else {
                 break;
             }
@@ -1653,25 +1664,103 @@ fn sql_header_words(mut rem: &str) -> impl Iterator<Item = &str> {
             return None;
         }
         let bytes = rem.as_bytes();
-        let mut end = rem.len();
-        for (i, ch) in rem.char_indices() {
+        let mut i = 0usize;
+        let mut in_double = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_double {
+                if b == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            let ch = rem[i..].chars().next()?;
             if ch.is_whitespace()
-                || (ch == '/' && bytes.get(i + 1) == Some(&b'*'))
-                || (ch == '-' && bytes.get(i + 1) == Some(&b'-'))
+                || ch == '('
+                || (b == b'/' && bytes.get(i + 1) == Some(&b'*'))
+                || (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
             {
-                end = i;
                 break;
             }
+            i += ch.len_utf8();
         }
-        let word = &rem[..end];
-        rem = &rem[end..];
+        let word = &rem[..i];
+        rem = &rem[i..];
         Some(word)
     })
 }
 
-/// 提取正在 CREATE/ALTER 的存储程序单元名称（全大写、无 schema 前缀）。
-/// 仅针对 PROCEDURE, FUNCTION, PACKAGE, TRIGGER, VIEW, TYPE。
-fn extract_program_unit_name(sql: &str) -> Option<String> {
+/// 正在 CREATE/ALTER 的程序单元定位信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProgramUnit {
+    owner: Option<String>,
+    name: String,
+    object_type: &'static str,
+}
+
+/// 归一化单个 SQL 标识符：双引号包裹则保留原大小写（还原 `""`），否则转大写（Unicode）。
+fn normalize_sql_ident(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        if inner.is_empty() {
+            None
+        } else if inner.contains("\"\"") {
+            Some(inner.replace("\"\"", "\""))
+        } else {
+            Some(inner.to_string())
+        }
+    } else {
+        let clean = s.trim_matches('\'');
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean.to_uppercase())
+        }
+    }
+}
+
+/// 按引号边界拆分可选的 `owner.name`。
+fn split_owner_and_name(raw: &str) -> (Option<&str>, &str) {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut last_dot = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'.' {
+            last_dot = Some(i);
+        }
+        i += 1;
+    }
+    match last_dot {
+        Some(pos) => (Some(&raw[..pos]), &raw[pos + 1..]),
+        None => (None, raw),
+    }
+}
+
+/// 提取正在 CREATE/ALTER 的存储程序单元（可选 schema 前缀 + 名称 + 对象类型；保留双引号标识符大小写）。
+/// 仅针对 PROCEDURE, FUNCTION, PACKAGE, PACKAGE BODY, TRIGGER, VIEW, TYPE, TYPE BODY。
+fn extract_program_unit_name(sql: &str) -> Option<ProgramUnit> {
     let head = first_word(sql);
     if !head.eq_ignore_ascii_case("CREATE") && !head.eq_ignore_ascii_case("ALTER") {
         return None;
@@ -1704,49 +1793,67 @@ fn extract_program_unit_name(sql: &str) -> Option<String> {
         }
     }
 
-    let target_name = if kw.eq_ignore_ascii_case("PROCEDURE")
-        || kw.eq_ignore_ascii_case("FUNCTION")
-        || kw.eq_ignore_ascii_case("PACKAGE")
-        || kw.eq_ignore_ascii_case("TRIGGER")
-        || kw.eq_ignore_ascii_case("VIEW")
-        || kw.eq_ignore_ascii_case("TYPE")
-    {
-        let mut next = words.next()?;
+    let (object_type, target_name) = if kw.eq_ignore_ascii_case("PROCEDURE") {
+        ("PROCEDURE", words.next()?)
+    } else if kw.eq_ignore_ascii_case("FUNCTION") {
+        ("FUNCTION", words.next()?)
+    } else if kw.eq_ignore_ascii_case("PACKAGE") {
+        let next = words.next()?;
         if next.eq_ignore_ascii_case("BODY") {
-            next = words.next()?;
+            ("PACKAGE BODY", words.next()?)
+        } else {
+            ("PACKAGE", next)
         }
-        next
+    } else if kw.eq_ignore_ascii_case("TRIGGER") {
+        ("TRIGGER", words.next()?)
+    } else if kw.eq_ignore_ascii_case("VIEW") {
+        ("VIEW", words.next()?)
+    } else if kw.eq_ignore_ascii_case("TYPE") {
+        let next = words.next()?;
+        if next.eq_ignore_ascii_case("BODY") {
+            ("TYPE BODY", words.next()?)
+        } else {
+            ("TYPE", next)
+        }
     } else {
         return None;
     };
 
-    let raw = target_name;
-    let name_part = raw.split('(').next()?.trim();
-    let unqual = if let Some((_, n)) = name_part.rsplit_once('.') {
-        n
-    } else {
-        name_part
-    };
-    let clean = unqual.trim_matches(|c| c == '"' || c == '\'');
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_ascii_uppercase())
-    }
+    let (raw_owner, raw_name) = split_owner_and_name(target_name.trim());
+    let owner = raw_owner.and_then(normalize_sql_ident);
+    let name = normalize_sql_ident(raw_name)?;
+    Some(ProgramUnit {
+        owner,
+        name,
+        object_type,
+    })
 }
 
 impl Db {
-    /// 取 USER_ERRORS 针对特定程序单元的编译错误明细（只读路径，自带断线重试）。
-    async fn fetch_user_errors(&self, unit_name: &str) -> Result<String, DbError> {
-        let r = self
-            .run_query(
-                "SELECT name, line, position, text FROM user_errors WHERE name = :1 ORDER BY sequence",
-                vec![ora_async::BindParam::input(ora_async::BindValue::Text(
-                    unit_name.to_string(),
-                ))],
+    /// 取 ALL_ERRORS（指定 schema 时）或 USER_ERRORS 针对特定程序单元的编译错误明细（只读路径，自带断线重试）。
+    async fn fetch_object_errors(&self, unit: &ProgramUnit) -> Result<String, DbError> {
+        let r = if let Some(owner) = &unit.owner {
+            self.run_query(
+                "SELECT type, name, line, position, text FROM all_errors WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY sequence",
+                vec![
+                    ora_async::BindParam::input(ora_async::BindValue::Text(owner.clone())),
+                    ora_async::BindParam::input(ora_async::BindValue::Text(unit.name.clone())),
+                    ora_async::BindParam::input(ora_async::BindValue::Text(unit.object_type.to_string())),
+                ],
                 100,
             )
-            .await?;
+            .await?
+        } else {
+            self.run_query(
+                "SELECT type, name, line, position, text FROM user_errors WHERE name = :1 AND type = :2 ORDER BY sequence",
+                vec![
+                    ora_async::BindParam::input(ora_async::BindValue::Text(unit.name.clone())),
+                    ora_async::BindParam::input(ora_async::BindValue::Text(unit.object_type.to_string())),
+                ],
+                100,
+            )
+            .await?
+        };
         fn cell(row: &[Value], i: usize) -> &str {
             row.get(i).and_then(Value::as_str).unwrap_or("")
         }
@@ -1755,11 +1862,12 @@ impl Db {
         for row in &r.rows {
             let _ = writeln!(
                 out,
-                "{} line {}:{} {}",
+                "{} {} line {}:{} {}",
                 cell(row, 0),
                 cell(row, 1),
                 cell(row, 2),
-                cell(row, 3)
+                cell(row, 3),
+                cell(row, 4)
             );
         }
         Ok(out)
@@ -1908,16 +2016,16 @@ fn value_to_json(v: ora_async::OracleValue) -> Value {
     use ora_async::OracleValue;
     match v {
         OracleValue::Null => Value::Null,
-        OracleValue::Int(i) => json!(i),
+        OracleValue::Int(i) => Value::Number(i.into()),
         OracleValue::Float(f) => json!(f),
         // NUMBER 以字符串返回：rust_decimal 精度无损，JSON number 会丢尾数
-        OracleValue::Number(d) => json!(d.to_string()),
-        OracleValue::Text(s) => json!(truncate_text(s)),
-        OracleValue::Binary(b) => json!(binary_preview(&b)),
-        OracleValue::Date(d) => json!(d.to_string()),
-        OracleValue::Timestamp(t) => json!(t.to_string()),
-        OracleValue::TimestampTz(t) => json!(t.to_rfc3339()),
-        OracleValue::Boolean(b) => json!(b),
+        OracleValue::Number(d) => Value::String(d.to_string()),
+        OracleValue::Text(s) => Value::String(truncate_text(s)),
+        OracleValue::Binary(b) => Value::String(binary_preview(&b)),
+        OracleValue::Date(d) => Value::String(d.to_string()),
+        OracleValue::Timestamp(t) => Value::String(t.to_string()),
+        OracleValue::TimestampTz(t) => Value::String(t.to_rfc3339()),
+        OracleValue::Boolean(b) => Value::Bool(b),
         // 游标值不该出现在平铺行里；驱动会展开隐式结果集
         OracleValue::Cursor(_) => Value::Null,
     }
@@ -2070,11 +2178,56 @@ mod tests {
     fn extract_program_unit_name_cases() {
         assert_eq!(
             extract_program_unit_name("create or replace procedure hr.my_proc(a int) is begin null; end;"),
-            Some("MY_PROC".to_string())
+            Some(ProgramUnit {
+                owner: Some("HR".to_string()),
+                name: "MY_PROC".to_string(),
+                object_type: "PROCEDURE",
+            })
         );
         assert_eq!(
             extract_program_unit_name("-- comment\nALTER PACKAGE BODY \"PkgName\" COMPILE"),
-            Some("PKGNAME".to_string())
+            Some(ProgramUnit {
+                owner: None,
+                name: "PkgName".to_string(),
+                object_type: "PACKAGE BODY",
+            })
+        );
+        assert_eq!(
+            extract_program_unit_name("CREATE PROCEDURE \"my.proc\" IS BEGIN NULL; END;"),
+            Some(ProgramUnit {
+                owner: None,
+                name: "my.proc".to_string(),
+                object_type: "PROCEDURE",
+            })
+        );
+        assert_eq!(
+            extract_program_unit_name("CREATE PROCEDURE \"my(proc\"(a INT) IS BEGIN NULL; END;"),
+            Some(ProgramUnit {
+                owner: None,
+                name: "my(proc".to_string(),
+                object_type: "PROCEDURE",
+            })
+        );
+        assert_eq!(
+            extract_program_unit_name("CREATE PROCEDURE \"my proc\" IS BEGIN NULL; END;"),
+            Some(ProgramUnit {
+                owner: None,
+                name: "my proc".to_string(),
+                object_type: "PROCEDURE",
+            })
+        );
+        assert_eq!(
+            extract_program_unit_name("CREATE PROCEDURE hr.\"my.proc\" IS BEGIN NULL; END;"),
+            Some(ProgramUnit {
+                owner: Some("HR".to_string()),
+                name: "my.proc".to_string(),
+                object_type: "PROCEDURE",
+            })
+        );
+        // Leading '(' must terminate cleanly instead of looping forever.
+        assert_eq!(
+            sql_header_words("CREATE PROCEDURE (x)").collect::<Vec<_>>(),
+            vec!["CREATE", "PROCEDURE", "x)"]
         );
         assert_eq!(extract_program_unit_name("SELECT 1 FROM dual"), None);
     }
@@ -2223,11 +2376,19 @@ mod tests {
         assert!(first_word("<<lbl>> BEGIN NULL; END;").eq_ignore_ascii_case("BEGIN"));
         assert_eq!(
             extract_program_unit_name("/* header */ CREATE OR REPLACE PROCEDURE my_proc IS BEGIN NULL; END;"),
-            Some("MY_PROC".to_string())
+            Some(ProgramUnit {
+                owner: None,
+                name: "MY_PROC".to_string(),
+                object_type: "PROCEDURE",
+            })
         );
         assert_eq!(
             extract_program_unit_name("/* header */ CREATE OR REPLACE PACKAGE BODY hr.my_pkg IS END;"),
-            Some("MY_PKG".to_string())
+            Some(ProgramUnit {
+                owner: Some("HR".to_string()),
+                name: "MY_PKG".to_string(),
+                object_type: "PACKAGE BODY",
+            })
         );
         assert_eq!(
             extract_program_unit_name("CREATE TABLE t (id INT, type VARCHAR2(20))"),

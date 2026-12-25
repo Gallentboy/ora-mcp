@@ -204,8 +204,7 @@ impl ConnectionBook {
         true
     }
 
-    /// 原子落盘（tmp + rename，写一半崩溃不损坏现有配置）。
-    /// 二进制格式追加 chmod 600（仅当前 OS 用户可读）；TOML 保持明文。
+    /// 原子落盘（tmp + rename，写一半崩溃不损坏现有配置），并追加 chmod 600（仅当前 OS 用户可读）。
     pub fn save(&self) -> Result<PathBuf, String> {
         let path = self.path.clone().ok_or("no config path to save")?;
         if let Some(dir) = path.parent() {

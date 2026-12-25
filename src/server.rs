@@ -141,15 +141,16 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let name = args.connection_name.trim();
         // 幂等复用检查：如果当前会话已经是该连接，且池测活（ping）健康，直接复用，不重建连接池
-        if let Some((banner, info)) = self.state.check_reusable_session(&args.connection_name).await {
+        if let Some((banner, info)) = self.state.check_reusable_session(name).await {
             tracing::info!(
                 "connect: reusing active session for `{}` (pool healthy)",
-                args.connection_name
+                name
             );
             return Ok(text_result(json!({
                 "connected": true,
-                "connection_name": args.connection_name,
+                "connection_name": name,
                 "reused_existing_session": true,
                 "user": info.username,
                 "schema": info.schema,
@@ -158,23 +159,21 @@ impl OraMcp {
             })));
         }
 
-        let (_, def) = self.state.get_connection(&args.connection_name).ok_or_else(|| {
+        let (_, def) = self.state.get_connection(name).ok_or_else(|| {
             McpError::invalid_params(
                 format!(
-                    "connection `{}` not found; call `connections_list` to see available ones",
-                    args.connection_name
+                    "connection `{name}` not found; call `connections_list` to see available ones"
                 ),
                 None,
             )
         })?;
-        let password = def.effective_password(&args.connection_name).ok_or_else(|| {
+        let password = def.effective_password(name).ok_or_else(|| {
             McpError::invalid_params(
                 format!(
-                    "no password for connection `{}`: set `password` in the config file \
+                    "no password for connection `{name}`: set `password` in the config file \
                      or the ORA_MCP_PASSWORD_{} (or legacy SQLCL_MCP_PASSWORD_{}) environment variable",
-                    args.connection_name,
-                    env_suffix(&args.connection_name),
-                    env_suffix(&args.connection_name)
+                    env_suffix(name),
+                    env_suffix(name)
                 ),
                 None,
             )
@@ -182,7 +181,7 @@ impl OraMcp {
 
         tracing::info!(
             "connect: {} as {} @ {}",
-            args.connection_name,
+            name,
             def.user,
             def.dsn
         );
@@ -190,11 +189,11 @@ impl OraMcp {
             .await
             .map_err(DbError::into_mcp)?;
         let info = db.session_info().await.map_err(DbError::into_mcp)?;
-        self.state.set_session(&args.connection_name, db, banner.clone()).await;
+        self.state.set_session(name, db, banner.clone()).await;
 
         Ok(text_result(json!({
             "connected": true,
-            "connection_name": args.connection_name,
+            "connection_name": name,
             "user": info.username,
             "schema": info.schema,
             "database": info.database,
@@ -210,7 +209,7 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let taken = match args.connection_name.as_deref() {
+        let taken = match args.connection_name.as_deref().map(str::trim) {
             Some(name) => self.state.take_session_by_name(name).await,
             None => self.state.take_session().await,
         };
@@ -315,22 +314,21 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let (_, def) = self.state.get_connection(&args.connection_name).ok_or_else(|| {
+        let name = args.connection_name.trim();
+        let (_, def) = self.state.get_connection(name).ok_or_else(|| {
             McpError::invalid_params(
                 format!(
-                    "connection `{}` not found; call `connections_list` to see available ones",
-                    args.connection_name
+                    "connection `{name}` not found; call `connections_list` to see available ones"
                 ),
                 None,
             )
         })?;
-        let password = def.effective_password(&args.connection_name).ok_or_else(|| {
+        let password = def.effective_password(name).ok_or_else(|| {
             McpError::invalid_params(
                 format!(
-                    "no password for connection `{}`: set `password`, ORA_MCP_PASSWORD_{}, or SQLCL_MCP_PASSWORD_{}",
-                    args.connection_name,
-                    env_suffix(&args.connection_name),
-                    env_suffix(&args.connection_name)
+                    "no password for connection `{name}`: set `password`, ORA_MCP_PASSWORD_{}, or SQLCL_MCP_PASSWORD_{}",
+                    env_suffix(name),
+                    env_suffix(name)
                 ),
                 None,
             )
@@ -342,7 +340,7 @@ impl OraMcp {
                 db.close();
                 Ok(text_result(json!({
                     "ok": true,
-                    "connection_name": args.connection_name,
+                    "connection_name": name,
                     "dsn": def.dsn,
                     "elapsed_ms": elapsed_ms,
                     "database_banner": banner,
@@ -350,7 +348,7 @@ impl OraMcp {
             }
             Err(e) => Ok(text_result(json!({
                 "ok": false,
-                "connection_name": args.connection_name,
+                "connection_name": name,
                 "dsn": def.dsn,
                 "elapsed_ms": start.elapsed().as_millis(),
                 "error": e.to_string(),
@@ -366,7 +364,7 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let requested_name = args.connection_name.as_deref();
+        let requested_name = args.connection_name.as_deref().map(str::trim);
 
         // 尝试获取当前活跃会话
         let session = self.state.session().await.ok();
@@ -530,9 +528,9 @@ impl OraMcp {
 
     /// Execute an entire SQL script file (equivalent to CLI `@file.sql`).
     /// Automatically splits statements by `;` and `/` (for PL/SQL blocks and procedures),
-    /// commits each statement on success, and supports both UTF-8 and GBK/GB18030 encodings.
+    /// commits each statement on success (unless an explicit transaction is active), and supports both UTF-8 and GBK/GB18030 encodings.
     /// Set `dry_run: true` to parse and preview statement boundaries without executing.
-    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, commits, and supports dry_run preview.")]
+    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, auto-commits outside explicit transactions, and supports dry_run preview.")]
     async fn execute_sql_file(
         &self,
         Parameters(args): Parameters<ExecuteSqlFileArgs>,
@@ -673,10 +671,8 @@ impl OraMcp {
     ) -> Result<CallToolResult, McpError> {
         let types: Vec<&'static str> = match &args.object_type {
             Some(t) => {
-                let Some(&matched) = OBJECT_TYPES
-                    .iter()
-                    .find(|&&k| k.eq_ignore_ascii_case(t))
-                else {
+                let normalized = t.trim().to_ascii_uppercase().replace('_', " ");
+                let Some(&matched) = OBJECT_TYPES.iter().find(|&&k| k == normalized) else {
                     return Err(McpError::invalid_params(
                         format!("object_type must be one of {OBJECT_TYPES:?}"),
                         None,
@@ -771,11 +767,16 @@ impl OraMcp {
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         let plan = if let Some(sql_id) = args.sql_id.as_deref() {
             tracing::info!("explain_plan cursor ({}): sql_id={sql_id}", session.name());
-            session
+            let mut p = session
                 .db()
                 .explain_cursor(sql_id, &format)
                 .await
-                .map_err(DbError::into_mcp)?
+                .map_err(DbError::into_mcp)?;
+            if args.sql.is_some() {
+                tracing::warn!("explain_plan: both sql_id and sql provided; using sql_id and ignoring sql");
+                p = format!("[note: both `sql_id` and `sql` were provided; used `sql_id` ({sql_id}) and ignored `sql`]\n{p}");
+            }
+            p
         } else {
             if self.state.is_read_only() {
                 return Err(McpError::invalid_params(
@@ -937,7 +938,7 @@ pub struct AddConnectionArgs {
     pub user: String,
     /// Database password.
     pub password: String,
-    /// Easy connect string: host[:port][/service], e.g. dbhost.example.com:1521/ORCLPDB1.
+    /// Easy connect string: host[:port][/service] or host[:port]/sid:<SID>, e.g. dbhost.example.com:1521/ORCLPDB1.
     pub dsn: String,
 }
 

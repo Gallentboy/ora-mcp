@@ -63,9 +63,12 @@ impl Queryable for Conn {
     async fn exec(&mut self, query: &str) -> Result<u64> {
         let mut routine = ExecRoutine::new(query, false, 0);
         let resp = routine.call(self).await?;
-        // 非 query 路径的隐式游标无人消费：立即关闭（防下条语句 ORA-01002）
+        // 非 query 路径的隐式游标与未关闭主游标无人消费：立即关闭（防 ORA-01000/01002）
         for ic in &resp.implicit {
             let _ = self.close_cursor(ic.cursor_id).await;
+        }
+        if resp.cursor_id != 0 {
+            let _ = self.close_cursor(resp.cursor_id).await;
         }
         Ok(resp.rows_affected)
     }
@@ -106,6 +109,9 @@ impl Queryable for Conn {
         let resp = routine.call(self).await?;
         for ic in &resp.implicit {
             let _ = self.close_cursor(ic.cursor_id).await;
+        }
+        if resp.cursor_id != 0 {
+            let _ = self.close_cursor(resp.cursor_id).await;
         }
         Ok(resp.rows_affected)
     }
@@ -158,6 +164,9 @@ impl Conn {
         let resp = routine.call(self).await?;
         for ic in &resp.implicit {
             let _ = self.close_cursor(ic.cursor_id).await;
+        }
+        if resp.cursor_id != 0 {
+            let _ = self.close_cursor(resp.cursor_id).await;
         }
         Ok((resp.rows_affected, resp.output_values))
     }

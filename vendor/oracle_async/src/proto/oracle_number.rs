@@ -471,14 +471,30 @@ pub fn encode_i64_to_number(val: i64) -> Vec<u8> {
     buf[..len].to_vec()
 }
 
+/// u64 → Oracle NUMBER 写入栈缓冲 `out`（长度至少 22 字节），返回写入字节数。
+#[inline]
+pub fn encode_u64_to_number_into(mut val: u64, out: &mut [u8; 22]) -> usize {
+    if val == 0 {
+        out[0] = 0x80;
+        return 1;
+    }
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    while val > 0 {
+        start -= 1;
+        digits[start] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    let m = &digits[start..];
+    let exp = m.len() as i32 - 1;
+    encode_mantissa_into(m, exp, false, out).unwrap_or(1)
+}
+
 /// u64 → Oracle NUMBER 字节（go-ora NewNumberFromUint64）
 pub fn encode_u64_to_number(val: u64) -> Vec<u8> {
-    if val == 0 {
-        return vec![0x80];
-    }
-    let s = val.to_string();
-    let exp = s.len() as i32 - 1;
-    encode_mantissa(&s, exp, false)
+    let mut buf = [0u8; 22];
+    let len = encode_u64_to_number_into(val, &mut buf);
+    buf[..len].to_vec()
 }
 
 /// 十进制字符串 → Oracle NUMBER（go-ora NewNumberFromString：支持小数与
@@ -489,34 +505,72 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
         return Err(Error::Decode("empty number string".into()));
     }
     let negative = trimmed.starts_with('-');
-    let mut mantissa = if negative || trimmed.starts_with('+') {
-        trimmed[1..].to_string()
+    let rest = if negative || trimmed.starts_with('+') {
+        &trimmed[1..]
     } else {
-        trimmed.to_string()
+        trimmed
     };
 
     let mut exp: i32 = 0;
-    // 科学计数法
-    if let Some(i) = mantissa.find(['e', 'E']) {
-        let exp_str = mantissa[i + 1..].to_string();
+    let body = if let Some(i) = rest.find(['e', 'E']) {
+        let exp_str = &rest[i + 1..];
         exp = exp_str
             .parse::<i32>()
             .map_err(|e| Error::Decode(format!("invalid exponent '{exp_str}': {e}")))?;
-        mantissa.truncate(i);
-    }
-    let mut is_float = false;
-    if let Some(i) = mantissa.find('.') {
-        mantissa.remove(i);
-        exp += i as i32 - 1;
-        is_float = true;
-    }
-    if !is_float {
-        exp += mantissa.len() as i32 - 1;
-    }
-    if mantissa.is_empty() || !mantissa.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Decode(format!("invalid number string: {val}")));
-    }
-    Ok(encode_mantissa(&mantissa, exp, negative))
+        &rest[..i]
+    } else {
+        rest
+    };
+
+    let (digits_bytes, owned_digits): (&[u8], Option<Vec<u8>>) = if body.len() <= 64 {
+        let mut stack = [0u8; 64];
+        let mut len = 0usize;
+        let mut dot_pos = None;
+        for (idx, &b) in body.as_bytes().iter().enumerate() {
+            if b == b'.' && dot_pos.is_none() {
+                dot_pos = Some(idx);
+            } else {
+                stack[len] = b;
+                len += 1;
+            }
+        }
+        if let Some(dp) = dot_pos {
+            exp += dp as i32 - 1;
+        } else {
+            exp += len as i32 - 1;
+        }
+        let slice = &stack[..len];
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return Err(Error::Decode(format!("invalid number string: {val}")));
+        }
+        let mut out = [0u8; 22];
+        if let Some(n) = encode_mantissa_into(slice, exp, negative, &mut out) {
+            return Ok(out[..n].to_vec());
+        }
+        (b"", Some(slice.to_vec()))
+    } else {
+        let mut mantissa = Vec::with_capacity(body.len());
+        let mut dot_pos = None;
+        for (idx, &b) in body.as_bytes().iter().enumerate() {
+            if b == b'.' && dot_pos.is_none() {
+                dot_pos = Some(idx);
+            } else {
+                mantissa.push(b);
+            }
+        }
+        if let Some(dp) = dot_pos {
+            exp += dp as i32 - 1;
+        } else {
+            exp += mantissa.len() as i32 - 1;
+        }
+        if mantissa.is_empty() || !mantissa.iter().all(u8::is_ascii_digit) {
+            return Err(Error::Decode(format!("invalid number string: {val}")));
+        }
+        (b"", Some(mantissa))
+    };
+    let m = owned_digits.as_deref().unwrap_or(digits_bytes);
+    let m_str = std::str::from_utf8(m).unwrap_or("");
+    Ok(encode_mantissa(m_str, exp, negative))
 }
 
 /// f64 → Oracle NUMBER（go-ora NewNumberFromFloat：先格式化 'e' 形态）

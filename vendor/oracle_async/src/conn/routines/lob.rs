@@ -21,7 +21,7 @@
 use log::{debug, trace};
 use crate::conn::Conn;
 use crate::error::{Error, OracleError, Result};
-use crate::io::{TtcReader, TtcWriter};
+use crate::io::TtcWriter;
 
 /// LOB 定位符与状态（go-ora Lob）
 #[derive(Debug, Clone, Default)]
@@ -150,24 +150,24 @@ fn write_op(w: &mut TtcWriter, lob: &LobRef, operation_id: u32, ttc_version: u8)
 /// 读 LOB 响应（go-ora Lob.read）：Msg 8 回填 locator/尺寸，Msg 14 取数据，
 /// Msg 4/9 结束
 async fn read_lob_response(conn: &mut Conn, lob: &mut LobRef, out: &mut Vec<u8>) -> Result<()> {
+    let mut chunk_buf = Vec::new();
     loop {
         let msg = conn.get_byte().await?;
         trace!("LOB response MsgCode: {msg}");
         match msg {
             8 => {
+                use bytes::Buf as _;
                 // 回填 source locator（同长）
                 if !lob.source_locator.is_empty() {
                     conn.ensure_in_buffer(lob.source_locator.len()).await?;
-                    let mut r = TtcReader::new(&mut conn.in_buffer);
-                    lob.source_locator = r.get_bytes(lob.source_locator.len())?;
+                    conn.in_buffer.copy_to_slice(&mut lob.source_locator);
                     lob.source_len = lob.source_locator.len();
                 } else {
                     lob.source_len = 0;
                 }
                 if !lob.dest_locator.is_empty() {
                     conn.ensure_in_buffer(lob.dest_locator.len()).await?;
-                    let mut r = TtcReader::new(&mut conn.in_buffer);
-                    lob.dest_locator = r.get_bytes(lob.dest_locator.len())?;
+                    conn.in_buffer.copy_to_slice(&mut lob.dest_locator);
                     lob.dest_len = lob.dest_locator.len();
                 } else {
                     lob.dest_len = 0;
@@ -193,8 +193,8 @@ async fn read_lob_response(conn: &mut Conn, lob: &mut LobRef, out: &mut Vec<u8>)
             }
             14 => {
                 // 数据块：单个 CLR
-                if let Some(chunk) = conn.read_clr().await? {
-                    out.extend_from_slice(&chunk);
+                if conn.read_clr_into(&mut chunk_buf).await? {
+                    out.extend_from_slice(&chunk_buf);
                 }
             }
             4 => {
@@ -299,11 +299,13 @@ pub async fn put_string(conn: &mut Conn, lob: &mut LobRef, text: &str) -> Result
     write_op(&mut w, lob, 0x40, conn.ttc_version);
     w.put_byte(0x0E);
     w.put_clr(&encoded);
-    debug!(
-        "Put LOB string: {} chars / {} bytes",
-        text.chars().count(),
-        encoded.len()
-    );
+    if log::log_enabled!(log::Level::Debug) {
+        debug!(
+            "Put LOB string: {} chars / {} bytes",
+            text.chars().count(),
+            encoded.len()
+        );
+    }
     conn.send_writer(w).await?;
     let mut sink = Vec::new();
     read_lob_response(conn, lob, &mut sink).await

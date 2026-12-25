@@ -229,6 +229,59 @@ pub fn count_bind_placeholders(sql: &str) -> usize {
     let mut in_single = false;
     let mut in_double = false;
     while i < bytes.len() {
+        if !in_single && !in_double {
+            // 跳过 -- 行注释
+            if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // 跳过 /* ... */ 块注释
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            // 跳过 Oracle q'...' / nq'...' 自定义定界符字符串
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let is_word_prev = prev.is_ascii_alphanumeric() || prev == b'_';
+            if !is_word_prev {
+                let q_pos = if (bytes[i] == b'q' || bytes[i] == b'Q')
+                    && bytes.get(i + 1) == Some(&b'\'')
+                {
+                    Some(i + 2)
+                } else if (bytes[i] == b'n' || bytes[i] == b'N')
+                    && matches!(bytes.get(i + 1), Some(b'q' | b'Q'))
+                    && bytes.get(i + 2) == Some(&b'\'')
+                {
+                    Some(i + 3)
+                } else {
+                    None
+                };
+                if let Some(delim_idx) = q_pos
+                    && let Some(&open) = bytes.get(delim_idx)
+                {
+                    let close = match open {
+                        b'[' => b']',
+                        b'{' => b'}',
+                        b'(' => b')',
+                        b'<' => b'>',
+                        other => other,
+                    };
+                    let mut j = delim_idx + 1;
+                    while j + 1 < bytes.len() && !(bytes[j] == close && bytes[j + 1] == b'\'') {
+                        j += 1;
+                    }
+                    i = (j + 2).min(bytes.len());
+                    continue;
+                }
+            }
+        }
         match bytes[i] {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
@@ -306,6 +359,21 @@ mod tests {
         assert_eq!(count_bind_placeholders("BEGIN x := 1; END;"), 0);
         // 双引号标识符内不算
         assert_eq!(count_bind_placeholders("SELECT \":x\" FROM dual"), 0);
+        // 行注释与块注释内不算
+        assert_eq!(
+            count_bind_placeholders("SELECT * FROM t WHERE a = :1 -- e.g. :2\nAND b = /* :3 */ :4"),
+            2
+        );
+        // 注释内的引号不干扰后续占位符
+        assert_eq!(
+            count_bind_placeholders("SELECT /* ' */ :a FROM dual -- \" \nWHERE b = :b"),
+            2
+        );
+        // Oracle q'...' / nq'...' 自定义定界符字符串内不算
+        assert_eq!(
+            count_bind_placeholders("SELECT q'[:x]' , nq'{:y}' , :z FROM dual"),
+            1
+        );
         // 同名重复出现按次数计
         assert_eq!(count_bind_placeholders("SELECT :a FROM t WHERE b = :a"), 2);
     }

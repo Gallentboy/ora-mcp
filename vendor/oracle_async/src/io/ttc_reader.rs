@@ -99,10 +99,9 @@ impl<'a> TtcReader<'a> {
             Some(pos) => (pos, pos + 1),
             None => (limit, limit),
         };
-        let mut bytes = Vec::with_capacity(copy_len);
-        bytes.extend_from_slice(&slice[..copy_len]);
+        let s = String::from_utf8_lossy(&slice[..copy_len]).into_owned();
         self.buf.advance(advance_len);
-        Ok(bytes_to_string_lossy(bytes))
+        Ok(s)
     }
 
     pub fn get_clr(&mut self) -> Result<Option<Vec<u8>>> {
@@ -139,6 +138,7 @@ impl<'a> TtcReader<'a> {
         }
     }
 
+    #[inline]
     pub fn get_dlc(&mut self) -> Result<Option<Vec<u8>>> {
         let length = self.get_int(4, true, true)? as usize;
         if length > 0 {
