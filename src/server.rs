@@ -301,11 +301,18 @@ impl OraMcp {
             .state
             .try_update_connection(&name, def.clone())
             .map_err(|msg| McpError::invalid_params(msg, None))?;
+        let invalidated_session = if let Some(session) = self.state.take_session_by_name(&name).await {
+            session.db.close();
+            true
+        } else {
+            false
+        };
         Ok(text_result(json!({
             "updated": true,
             "connection_name": name,
             "user": def.user,
             "dsn": def.dsn,
+            "invalidated_open_session": invalidated_session,
             "saved": outcome.saved,
             "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
             "save_error": outcome.save_error,
@@ -455,9 +462,8 @@ impl OraMcp {
             session.name(),
             OneLine(&args.sql, 120)
         );
-        let in_tx = session.db().in_tx().await;
         let capture_output = args.capture_output.unwrap_or(false);
-        let outcome = session
+        let (outcome, committed) = session
             .db()
             .execute_with_options(&args.sql, capture_output)
             .await
@@ -465,16 +471,16 @@ impl OraMcp {
         Ok(text_result(match outcome {
             ExecOutcome::DdlOk => json!({ "status": "ok", "kind": "ddl" }),
             ExecOutcome::RowsAffected { count } => {
-                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": !in_tx })
+                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": committed })
             }
             ExecOutcome::Plsql {
                 dbms_output,
                 implicit_rows,
             } => {
                 if implicit_rows.is_empty() {
-                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": !in_tx })
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": committed })
                 } else {
-                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "implicit_rows": implicit_rows, "committed": !in_tx })
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "implicit_rows": implicit_rows, "committed": committed })
                 }
             }
         }))
@@ -865,7 +871,7 @@ impl OraMcp {
     }
 
     /// Read a chunk of a large CLOB or BLOB column using `DBMS_LOB.GETLENGTH` and `DBMS_LOB.SUBSTR`.
-    /// `offset` is 1-based; CLOB chunks are capped at 4000 chars and BLOB chunks at 512 bytes (returned as hex).
+    /// `offset` is 1-based; CLOB chunks are capped at 1000 chars (UTF-8 safe) and BLOB chunks at 512 bytes (hex).
     #[tool(description = "Read a chunk of a large CLOB/BLOB column (paginated via 1-based `offset` and `length`).")]
     async fn read_lob_chunk(
         &self,
@@ -882,7 +888,7 @@ impl OraMcp {
                 ));
             }
         };
-        let default_len = if is_blob { 512 } else { 4000 };
+        let default_len = if is_blob { 512 } else { 1000 };
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         let res = session
             .db()
@@ -1082,7 +1088,6 @@ impl ExplainPlanArgs {
 // ----------------------------------------------------------------------
 
 /// 统一以 JSON 文本内容返回（对 LLM 最易读、也带结构）。
-#[inline(always)]
 fn text_result(v: serde_json::Value) -> CallToolResult {
     CallToolResult::success(vec![rmcp::model::ContentBlock::text(v.to_string())])
 }

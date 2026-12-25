@@ -39,6 +39,7 @@ pub(crate) fn oracle_error_text(code: i32) -> Option<OracleErrorText> {
 /// 把中文解释组装成结构化多行：消息（占位符已替换实参）/ 原因 / 处理建议 /
 /// 残余实参（占位符耗尽后剩下的 arguments，仍具定位价值）。
 fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> String {
+    use std::fmt::Write as _;
     let (message, rest) = substitute_placeholders(text.message, args);
     let mut out = format!("ORA-{code:05}：{message}");
     if !text.cause.is_empty() {
@@ -50,7 +51,14 @@ fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> Stri
         out.push_str(text.action);
     }
     if !rest.is_empty() {
-        out.push_str(&format!("（其余参数：{}）", rest.join("、")));
+        out.push_str("（其余参数：");
+        for (i, arg) in rest.iter().enumerate() {
+            if i > 0 {
+                out.push('、');
+            }
+            out.push_str(arg);
+        }
+        let _ = write!(out, "）");
     }
     out
 }
@@ -62,21 +70,32 @@ fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> Stri
 /// arguments 数组恰好按占位符出现顺序传回实参——按洞逐个填入即可还原
 /// 真实消息（如 `(AP_FAP.TAP_PK)`）。洞多于实参时剩余洞保留 "string" 原样
 ///（说明服务器没传全）；实参多于洞时剩余实参由调用方追加，不丢信息。
-fn substitute_placeholders(message: &str, args: &[String]) -> (String, Vec<String>) {
-    let mut rest = args.iter();
-    let mut out = String::with_capacity(message.len());
-    let mut parts = message.split("string");
-    if let Some(first) = parts.next() {
-        out.push_str(first);
+fn substitute_placeholders<'a>(
+    message: &'a str,
+    args: &'a [String],
+) -> (std::borrow::Cow<'a, str>, &'a [String]) {
+    if args.is_empty() {
+        return (std::borrow::Cow::Borrowed(message), args);
     }
-    for part in parts {
-        match rest.next() {
-            Some(arg) => out.push_str(arg),
-            None => out.push_str("string"),
+    let Some(first_pos) = message.find("string") else {
+        return (std::borrow::Cow::Borrowed(message), args);
+    };
+    let mut out = String::with_capacity(message.len() + args.len() * 8);
+    out.push_str(&message[..first_pos]);
+    let mut rem = &message[first_pos..];
+    let mut used = 0;
+    while let Some(pos) = rem.find("string") {
+        out.push_str(&rem[..pos]);
+        if let Some(arg) = args.get(used) {
+            out.push_str(arg);
+            used += 1;
+        } else {
+            out.push_str("string");
         }
-        out.push_str(part);
+        rem = &rem[pos + "string".len()..];
     }
-    (out, rest.cloned().collect())
+    out.push_str(rem);
+    (std::borrow::Cow::Owned(out), &args[used..])
 }
 
 /// 服务器错误（ORA 码 + 原文）→ 展示文案。

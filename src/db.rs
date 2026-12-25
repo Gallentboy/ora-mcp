@@ -110,6 +110,8 @@ pub struct Db {
     pool: Pool<ConnManager>,
     /// 显式事务占用的专属连接；为 Some 时 execute 不自动提交，query 也在此连接上读取未提交变更。
     tx_conn: std::sync::Arc<tokio::sync::Mutex<Option<deadpool::managed::Object<ConnManager>>>>,
+    /// 无锁事务状态镜像，供 `sessions_list` 等只读路径读取而不阻塞于 `tx_conn` 锁。
+    in_tx_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Db {
@@ -150,6 +152,7 @@ impl Db {
         let db = Self {
             pool,
             tx_conn: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            in_tx_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let banner = db.fetch_banner().await?;
         spawn_heartbeat(db.pool.clone());
@@ -166,35 +169,53 @@ impl Db {
         }
         let conn = self.checkout_raw().await.map_err(db_error_from)?;
         *guard = Some(conn);
+        self.in_tx_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
-    /// 提交当前显式事务并归还连接至池。
+    /// 提交当前显式事务并归还连接至池；若提交失败则直接销毁连接，避免脏事务回池。
     pub async fn commit_tx(&self) -> Result<(), DbError> {
         let mut guard = self.tx_conn.lock().await;
         let Some(mut conn) = guard.take() else {
+            self.in_tx_flag
+                .store(false, std::sync::atomic::Ordering::Release);
             return Err(DbError::Sql(
                 "no active transaction; call `begin_tx` first".into(),
             ));
         };
-        conn.commit().await.map_err(db_error_from)
+        self.in_tx_flag
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Err(e) = conn.commit().await {
+            let _raw = deadpool::managed::Object::take(conn);
+            return Err(db_error_from(e));
+        }
+        Ok(())
     }
 
-    /// 回滚当前显式事务并归还连接至池。
+    /// 回滚当前显式事务并归还连接至池；若回滚失败则直接销毁连接，避免脏事务回池。
     pub async fn rollback_tx(&self) -> Result<(), DbError> {
         let mut guard = self.tx_conn.lock().await;
         let Some(mut conn) = guard.take() else {
+            self.in_tx_flag
+                .store(false, std::sync::atomic::Ordering::Release);
             return Err(DbError::Sql(
                 "no active transaction; call `begin_tx` first".into(),
             ));
         };
-        conn.rollback().await.map_err(db_error_from)
+        self.in_tx_flag
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Err(e) = conn.rollback().await {
+            let _raw = deadpool::managed::Object::take(conn);
+            return Err(db_error_from(e));
+        }
+        Ok(())
     }
 
-    /// 当前会话是否处于显式事务中。
+    /// 当前会话是否处于显式事务中（无锁读取）。
     #[inline]
-    pub async fn in_tx(&self) -> bool {
-        self.tx_conn.lock().await.is_some()
+    pub fn in_tx(&self) -> bool {
+        self.in_tx_flag.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 对连接池借出一条连接进行协议级 ping 测活。
@@ -276,6 +297,7 @@ impl Db {
     }
 
     /// 执行只读查询，支持可选位置绑定参数（`:1`, `:2`, ...）与超时保护（秒）。
+    /// 超时取消时会丢弃可能处于半截协议状态的连接，防止脏连接回池或留在 `tx_conn` 中。
     pub async fn query_with_options(
         &self,
         sql: &str,
@@ -288,17 +310,61 @@ impl Db {
             .iter()
             .map(json_to_bind_param)
             .collect::<Result<_, _>>()?;
-        let fut = self.run_query(sql, bind_params, max_rows);
+
         if let Some(secs) = timeout_secs {
             let clamped = secs.clamp(1, 300);
-            match tokio::time::timeout(std::time::Duration::from_secs(clamped), fut).await {
-                Ok(res) => res,
-                Err(_) => Err(DbError::Sql(format!(
-                    "query timed out after {clamped}s (connection cancelled)"
-                ))),
+            let dur = std::time::Duration::from_secs(clamped);
+            // 事务路径：超时直接销毁 tx_conn 并重置 in_tx_flag，避免失步连接污染后续语句
+            if self.in_tx() {
+                let mut guard = self.tx_conn.lock().await;
+                if let Some(mut conn) = guard.take() {
+                    let res = tokio::time::timeout(
+                        dur,
+                        run_query_on_conn(&mut conn, sql, bind_params, max_rows),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(qr)) => {
+                            *guard = Some(conn);
+                            return Ok(qr);
+                        }
+                        Ok(Err(e)) => {
+                            if is_broken_wire(&e) {
+                                let _raw = deadpool::managed::Object::take(conn);
+                                self.in_tx_flag
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                            } else {
+                                *guard = Some(conn);
+                            }
+                            return Err(db_error_from(e));
+                        }
+                        Err(_) => {
+                            let _raw = deadpool::managed::Object::take(conn);
+                            self.in_tx_flag
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            return Err(DbError::Sql(format!(
+                                "query timed out after {clamped}s (transaction connection reset)"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // 非事务路径：借出连接后用 timeout 包裹；超时则 Object::take 销毁连接不归还池
+            let mut conn = self.checkout_raw().await.map_err(db_error_from)?;
+            match tokio::time::timeout(dur, run_query_on_conn(&mut conn, sql, bind_params, max_rows))
+                .await
+            {
+                Ok(res) => res.map_err(db_error_from),
+                Err(_) => {
+                    let _raw = deadpool::managed::Object::take(conn);
+                    Err(DbError::Sql(format!(
+                        "query timed out after {clamped}s (connection discarded)"
+                    )))
+                }
             }
         } else {
-            fut.await
+            self.run_query(sql, bind_params, max_rows).await
         }
     }
 
@@ -308,15 +374,16 @@ impl Db {
     /// **提交阶段**断线不自动重试：提交可能已生效，盲目重发会重复执行；
     /// 此时返回"提交状态未知"错误，让 LLM/用户重新查询确认。
     pub async fn execute(&self, sql: &str) -> Result<ExecOutcome, DbError> {
-        self.execute_with_options(sql, false).await
+        self.execute_with_options(sql, false).await.map(|(o, _)| o)
     }
 
-    /// 执行写操作；`capture_output = true` 且为 PL/SQL 块时自动开启并读取 `DBMS_OUTPUT` 缓冲。
+    /// 执行写操作并原子返回 `(ExecOutcome, committed)`；
+    /// `capture_output = true` 且为 PL/SQL 块时自动开启并读取 `DBMS_OUTPUT` 缓冲。
     pub async fn execute_with_options(
         &self,
         sql: &str,
         capture_output: bool,
-    ) -> Result<ExecOutcome, DbError> {
+    ) -> Result<(ExecOutcome, bool), DbError> {
         if is_readonly_stmt(sql) {
             return Err(DbError::Sql(
                 "read-only statement: use the `query` tool for SELECT/WITH".into(),
@@ -356,11 +423,9 @@ impl Db {
                         return Err(DbError::Compile(errors));
                     }
                 }
-                return Ok(classify_exec_with_outputs(
-                    sql,
-                    affected,
-                    dbms_output,
-                    implicit_rows,
+                return Ok((
+                    classify_exec_with_outputs(sql, affected, dbms_output, implicit_rows),
+                    false,
                 ));
             }
         }
@@ -415,11 +480,9 @@ impl Db {
             }
         }
 
-        Ok(classify_exec_with_outputs(
-            sql,
-            affected,
-            dbms_output,
-            implicit_rows,
+        Ok((
+            classify_exec_with_outputs(sql, affected, dbms_output, implicit_rows),
+            true,
         ))
     }
 
@@ -503,8 +566,6 @@ impl Db {
                 vec![BindParam::input(BindValue::Text(tbl.clone()))],
             )
         };
-        let columns = self.run_query(cols_sql, cols_params, 1000).await?;
-
         let (cons_sql, cons_params) = if let Some(ref o) = owner_upper {
             (
                 "SELECT con.constraint_name, con.constraint_type, cc.column_name, \
@@ -533,7 +594,6 @@ impl Db {
                 vec![BindParam::input(BindValue::Text(tbl.clone()))],
             )
         };
-        let constraints = self.run_query(cons_sql, cons_params, 500).await?;
 
         let (stats_sql, stats_params) = if let Some(ref o) = owner_upper {
             (
@@ -549,7 +609,22 @@ impl Db {
                 vec![BindParam::input(BindValue::Text(tbl.clone()))],
             )
         };
-        let table_stats = self.run_query(stats_sql, stats_params, 1).await.ok();
+
+        let (columns_res, constraints_res, stats_res) = if self.in_tx() {
+            let c = self.run_query(cols_sql, cols_params, 1000).await;
+            let k = self.run_query(cons_sql, cons_params, 500).await;
+            let s = self.run_query(stats_sql, stats_params, 1).await;
+            (c, k, s)
+        } else {
+            tokio::join!(
+                self.run_query(cols_sql, cols_params, 1000),
+                self.run_query(cons_sql, cons_params, 500),
+                self.run_query(stats_sql, stats_params, 1),
+            )
+        };
+        let columns = columns_res?;
+        let constraints = constraints_res?;
+        let table_stats = stats_res.ok();
 
         Ok(json!({
             "table_name": tbl,
@@ -623,20 +698,19 @@ impl Db {
         use ora_async::OracleValue;
         require_readonly(sql)?;
 
+        let explain_sql = format!("EXPLAIN PLAN FOR {sql}");
+        let display_sql =
+            format!("SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, '{format}'))");
         // 整体断线重试安全：EXPLAIN PLAN 只写 PLAN_TABLE，重复执行无业务副作用
         let plan = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
                     // EXPLAIN PLAN 是写 PLAN_TABLE 的 DML，语句本身可能很长，直接拼接
-                    conn.exec(&format!("EXPLAIN PLAN FOR {sql}")).await?;
+                    conn.exec(&explain_sql).await?;
                     conn.commit().await?;
 
-                    let mut rs = conn
-                        .query(&format!(
-                            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, '{format}'))"
-                        ))
-                        .await?;
+                    let mut rs = conn.query(&display_sql).await?;
                     let mut lines = Vec::new();
                     while let Some(row) = rs.next_row().await? {
                         // 首列 PLAN_TABLE_OUTPUT
@@ -782,9 +856,11 @@ impl Db {
                    ON pkc.owner = pk.owner AND pkc.constraint_name = pk.constraint_name \
                   AND pkc.position = fkc.position \
                  WHERE fk.constraint_type = 'R' \
-                   AND ((fk.owner = :1 AND fk.table_name = :2) OR (pk.owner = :1 AND pk.table_name = :2)) \
+                   AND ((fk.owner = :1 AND fk.table_name = :2) OR (pk.owner = :3 AND pk.table_name = :4)) \
                  ORDER BY fk.table_name, fk.constraint_name, fkc.position",
                 vec![
+                    BindParam::input(BindValue::Text(o.clone())),
+                    BindParam::input(BindValue::Text(t.clone())),
                     BindParam::input(BindValue::Text(o)),
                     BindParam::input(BindValue::Text(t)),
                 ],
@@ -815,9 +891,12 @@ impl Db {
                  JOIN user_cons_columns pkc \
                    ON pkc.constraint_name = pk.constraint_name AND pkc.position = fkc.position \
                  WHERE fk.constraint_type = 'R' \
-                   AND (fk.table_name = :1 OR pk.table_name = :1) \
+                   AND (fk.table_name = :1 OR pk.table_name = :2) \
                  ORDER BY fk.table_name, fk.constraint_name, fkc.position",
-                vec![BindParam::input(BindValue::Text(t))],
+                vec![
+                    BindParam::input(BindValue::Text(t.clone())),
+                    BindParam::input(BindValue::Text(t)),
+                ],
             ),
             (None, None) => (
                 "SELECT fk.table_name, fk.constraint_name, fkc.column_name, \
@@ -894,43 +973,38 @@ impl Db {
 
     /// 数据库健康诊断：汇总无效对象、编译错误，以及（有权限时）锁等待与阻塞会话。
     pub async fn db_health_check(&self) -> Result<Value, DbError> {
-        let invalid_objects = self
-            .run_query(
-                "SELECT object_name, object_type, last_ddl_time \
-                 FROM user_objects WHERE status = 'INVALID' \
-                 ORDER BY object_type, object_name",
-                Vec::new(),
-                200,
+        let invalid_sql = "SELECT object_name, object_type, last_ddl_time \
+             FROM user_objects WHERE status = 'INVALID' \
+             ORDER BY object_type, object_name";
+        let err_sql = "SELECT name, type, line, position, text \
+             FROM user_errors ORDER BY name, sequence";
+        let lock_sql = "SELECT COUNT(*) FROM v$locked_object";
+        let blk_sql = "SELECT sid, serial#, username, blocking_session, event, seconds_in_wait \
+             FROM v$session WHERE blocking_session IS NOT NULL \
+             ORDER BY seconds_in_wait DESC";
+
+        let (inv_res, err_res, lock_res, blk_res) = if self.in_tx() {
+            let a = self.run_query(invalid_sql, Vec::new(), 200).await;
+            let b = self.run_query(err_sql, Vec::new(), 100).await;
+            let c = self.run_query(lock_sql, Vec::new(), 1).await;
+            let d = self.run_query(blk_sql, Vec::new(), 50).await;
+            (a, b, c, d)
+        } else {
+            tokio::join!(
+                self.run_query(invalid_sql, Vec::new(), 200),
+                self.run_query(err_sql, Vec::new(), 100),
+                self.run_query(lock_sql, Vec::new(), 1),
+                self.run_query(blk_sql, Vec::new(), 50),
             )
-            .await?;
-        let compile_errors = self
-            .run_query(
-                "SELECT name, type, line, position, text \
-                 FROM user_errors ORDER BY name, sequence",
-                Vec::new(),
-                100,
-            )
-            .await?;
-        let locked_objects = self
-            .run_query(
-                "SELECT COUNT(*) FROM v$locked_object",
-                Vec::new(),
-                1,
-            )
-            .await
+        };
+
+        let invalid_objects = inv_res?;
+        let compile_errors = err_res?;
+        let locked_objects = lock_res
             .ok()
             .and_then(|q| q.rows.into_iter().next())
             .and_then(|r| r.into_iter().next());
-        let blocking_sessions = self
-            .run_query(
-                "SELECT sid, serial#, username, blocking_session, event, seconds_in_wait \
-                 FROM v$session WHERE blocking_session IS NOT NULL \
-                 ORDER BY seconds_in_wait DESC",
-                Vec::new(),
-                50,
-            )
-            .await
-            .ok();
+        let blocking_sessions = blk_res.ok();
 
         Ok(json!({
             "invalid_objects": invalid_objects,
@@ -941,7 +1015,8 @@ impl Db {
     }
 
     /// 分页读取超长 CLOB/BLOB 字段（基于 `DBMS_LOB.GETLENGTH` + `DBMS_LOB.SUBSTR`）。
-    /// `offset` 从 1 开始；CLOB 单次最多 4000 字符、BLOB 单次最多 512 字节（避免被 JSON 预览层再次截断）。
+    /// `offset` 从 1 开始；CLOB 单次最多 1000 字符（UTF-8 四字节安全，避免 SQL `VARCHAR2` 4000 字节报 ORA-06502），
+    /// BLOB 单次最多 512 字节（避免被 JSON 预览层再次截断）。
     #[allow(clippy::too_many_arguments)]
     pub async fn read_lob_chunk(
         &self,
@@ -971,18 +1046,10 @@ impl Db {
             tbl.to_string()
         };
         let cond = where_clause.trim();
-        if cond.is_empty() || cond.contains(';') {
-            return Err(DbError::Sql(
-                "where_clause must be non-empty and must not contain `;`".into(),
-            ));
-        }
+        validate_lob_where_clause(cond)?;
 
         let eff_offset = offset.max(1);
-        let max_len = if is_blob {
-            CELL_BINARY_MAX
-        } else {
-            CELL_TEXT_MAX
-        };
+        let max_len = if is_blob { CELL_BINARY_MAX } else { 1000 };
         let eff_len = length.clamp(1, max_len);
 
         let sql = format!(
@@ -1077,15 +1144,23 @@ impl Db {
         {
             let mut guard = self.tx_conn.lock().await;
             if let Some(conn) = guard.as_mut() {
-                return run_query_on_conn(conn, sql, &params, max_rows)
+                return run_query_on_conn(conn, sql, params, max_rows)
                     .await
                     .map_err(db_error_from);
             }
         }
+        let mut params_opt = Some(params);
+        let mut attempts_left = WIRE_RETRY_ATTEMPTS;
         self.retry_on_wire(|| {
-            Box::pin(async {
+            let cur_params = if attempts_left <= 1 {
+                params_opt.take().unwrap_or_default()
+            } else {
+                params_opt.as_ref().cloned().unwrap_or_default()
+            };
+            attempts_left = attempts_left.saturating_sub(1);
+            Box::pin(async move {
                 let mut conn = self.checkout_raw().await?;
-                run_query_on_conn(&mut conn, sql, &params, max_rows).await
+                run_query_on_conn(&mut conn, sql, cur_params, max_rows).await
             })
         })
         .await
@@ -1095,13 +1170,13 @@ impl Db {
 async fn run_query_on_conn(
     conn: &mut ora_async::Conn,
     sql: &str,
-    params: &[ora_async::BindParam],
+    params: Vec<ora_async::BindParam>,
     max_rows: usize,
 ) -> Result<QueryResult, ora_async::Error> {
     let mut rs = if params.is_empty() {
         conn.query(sql).await?
     } else {
-        conn.query_with_params(sql, params.to_vec()).await?
+        conn.query_with_params(sql, params).await?
     };
 
     let columns = rs
@@ -1219,7 +1294,6 @@ pub struct ServerStats {
 }
 
 /// 校验连接串格式（add_connection 提前报错用）。
-#[inline(always)]
 pub fn validate_dsn(dsn: &str) -> Result<(), DbError> {
     parse_dsn(dsn).map(|_| ())
 }
@@ -1240,23 +1314,20 @@ pub fn target_key(
     dsn: &str,
 ) -> Result<(String, u16, Option<String>, String), DbError> {
     let (host, port, target) = parse_dsn(dsn)?;
-    let host = match host.trim().to_ascii_lowercase().as_str() {
-        "localhost" => "127.0.0.1".to_string(),
-        other => other.to_string(),
+    let lower_host = host.trim().to_ascii_lowercase();
+    let host = if lower_host == "localhost" {
+        "127.0.0.1".to_string()
+    } else {
+        lower_host
     };
     let target_norm = target.map(|t| match t {
         DsnTarget::Service(s) => s.trim().to_ascii_lowercase(),
         DsnTarget::Sid(s) => format!("sid:{}", s.trim().to_ascii_lowercase()),
     });
-    Ok((
-        host,
-        port,
-        target_norm,
-        user.trim().to_ascii_lowercase(),
-    ))
+    Ok((host, port, target_norm, user.trim().to_ascii_lowercase()))
 }
 
-/// 解析 easy connect 串：`host[:port][/service]` 或 `host[:port]/sid:<SID>`。
+/// 解析 easy connect 串：`host[:port][/service]` 或 `host[:port]/sid:<SID>`（`sid:` 大小写不敏感）。
 /// 驱动不支持 TNS 别名/描述串，这里是最小子集（不支持 IPv6 字面量）。
 fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<DsnTarget>), DbError> {
     let dsn = dsn.trim();
@@ -1265,7 +1336,9 @@ fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<DsnTarget>), DbError> {
     }
     let (host_port, target) = match dsn.split_once('/') {
         Some((hp, raw)) => {
-            if let Some(sid) = raw.strip_prefix("sid:").or_else(|| raw.strip_prefix("SID:")) {
+            if let Some((prefix, sid)) = raw.split_once(':')
+                && prefix.eq_ignore_ascii_case("sid")
+            {
                 (hp, Some(DsnTarget::Sid(sid.to_string())))
             } else {
                 (hp, Some(DsnTarget::Service(raw.to_string())))
@@ -1325,6 +1398,61 @@ fn is_valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
 }
 
+/// 校验 `read_lob_chunk` 的 `where_clause`，阻止分号、注释、括号逃逸与 `UNION` 注入。
+fn validate_lob_where_clause(cond: &str) -> Result<(), DbError> {
+    if cond.is_empty() {
+        return Err(DbError::Sql("where_clause must not be empty".into()));
+    }
+    if cond.contains(';') || cond.contains("--") || cond.contains("/*") || cond.contains("*/") {
+        return Err(DbError::Sql(
+            "where_clause must not contain `;` or SQL comments".into(),
+        ));
+    }
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    let bytes = cond.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_quote && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_quote = !in_quote;
+                }
+            }
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(DbError::Sql(
+                        "where_clause has unbalanced closing parenthesis".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_quote || depth != 0 {
+        return Err(DbError::Sql(
+            "where_clause has unbalanced quotes or parentheses".into(),
+        ));
+    }
+    let upper = cond.to_ascii_uppercase();
+    for kw in ["UNION", "SELECT", "INTERSECT", "MINUS"] {
+        if upper
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == kw)
+        {
+            return Err(DbError::Sql(format!(
+                "where_clause must not contain `{kw}` keyword"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 驱动错误 → 用户可读文本。
 /// 服务器错误走中文码表（19c 全量译文，缺消息文件形态重组为可读文案）；
 /// 其余（网络/协议/监听器拒绝串）嗅探 ORA-xxxxx 接码表，无码原样透传。
@@ -1356,6 +1484,7 @@ pub(crate) fn is_readonly_stmt(sql: &str) -> bool {
 }
 
 /// 跳过前导空白、`--` 行注释、`/* ... */` 块注释及 `(`，返回首个关键词切片（零分配）。
+/// 同时在紧邻关键词的 `/*` 或 `--` 处截断，兼容 `SELECT/*+ HINT */1`。
 #[inline]
 fn first_word(sql: &str) -> &str {
     let mut s = sql;
@@ -1371,14 +1500,30 @@ fn first_word(sql: &str) -> &str {
             break;
         }
     }
-    s.split(|c: char| c.is_whitespace() || c == '(')
-        .find(|tok| !tok.is_empty())
-        .unwrap_or("")
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace() || b == b'(' {
+            break;
+        }
+        if (b == b'/' && bytes.get(end + 1) == Some(&b'*'))
+            || (b == b'-' && bytes.get(end + 1) == Some(&b'-'))
+        {
+            break;
+        }
+        end += 1;
+    }
+    &s[..end]
 }
 
 /// 提取正在 CREATE/ALTER 的存储程序单元名称（全大写、无 schema 前缀）。
 /// 仅针对 PROCEDURE, FUNCTION, PACKAGE, TRIGGER, VIEW, TYPE。
 fn extract_program_unit_name(sql: &str) -> Option<String> {
+    let head = first_word(sql);
+    if !head.eq_ignore_ascii_case("CREATE") && !head.eq_ignore_ascii_case("ALTER") {
+        return None;
+    }
     let mut words = sql
         .lines()
         .map(|l| {
@@ -1434,19 +1579,16 @@ impl Db {
     async fn fetch_user_errors(&self, unit_name: &str) -> Result<String, DbError> {
         let r = self
             .run_query(
-                "SELECT name, line, position, text FROM user_errors                  WHERE name = :1                  ORDER BY sequence",
+                "SELECT name, line, position, text FROM user_errors WHERE name = :1 ORDER BY sequence",
                 vec![ora_async::BindParam::input(ora_async::BindValue::Text(
                     unit_name.to_string(),
                 ))],
                 100,
             )
             .await?;
-        let cell = |row: &Vec<Value>, i: usize| -> String {
-            row.get(i)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
+        fn cell(row: &[Value], i: usize) -> &str {
+            row.get(i).and_then(Value::as_str).unwrap_or("")
+        }
         use std::fmt::Write as _;
         let mut out = String::new();
         for row in &r.rows {
@@ -1576,7 +1718,7 @@ async fn drain_dbms_output(conn: &mut ora_async::Conn, max_lines: usize) -> Vec<
         };
         let status = match outputs.get(1) {
             Some(OracleValue::Int(i)) => *i,
-            Some(OracleValue::Number(d)) => d.to_string().parse::<i64>().unwrap_or(1),
+            Some(OracleValue::Number(d)) if d.is_zero() => 0,
             _ => 1,
         };
         if status != 0 {
@@ -1804,5 +1946,39 @@ mod tests {
         assert!(!is_valid_ident("1TABLE"));
         assert!(!is_valid_ident("EMP; DROP TABLE X"));
         assert!(!is_valid_ident("HR.EMP"));
+    }
+
+    #[test]
+    fn parse_dsn_sid_case_insensitive() {
+        assert_eq!(
+            parse_dsn("db.local:1521/Sid:ORCL").unwrap(),
+            ("db.local".to_string(), 1521, Some(DsnTarget::Sid("ORCL".to_string())))
+        );
+        assert_eq!(
+            parse_dsn("db.local/sId:XE").unwrap(),
+            ("db.local".to_string(), 1521, Some(DsnTarget::Sid("XE".to_string())))
+        );
+    }
+
+    #[test]
+    fn is_readonly_stmt_handles_adjacent_comments() {
+        assert!(is_readonly_stmt("SELECT/*+ INDEX(t) */1 FROM dual"));
+        assert!(is_readonly_stmt("WITH/*c*/cte AS (SELECT 1 FROM dual) SELECT * FROM cte"));
+        assert!(is_readonly_stmt("SELECT--inline\n1 FROM dual"));
+        assert!(!is_readonly_stmt("DELETE/*+ HINT */FROM emp"));
+    }
+
+    #[test]
+    fn validate_lob_where_clause_cases() {
+        assert!(validate_lob_where_clause("id = :1").is_ok());
+        assert!(validate_lob_where_clause("id = :1 AND code = 'O''Brien'").is_ok());
+        assert!(validate_lob_where_clause("(id = :1 OR id = :2)").is_ok());
+        assert!(validate_lob_where_clause("").is_err());
+        assert!(validate_lob_where_clause("id = 1; DROP TABLE x").is_err());
+        assert!(validate_lob_where_clause("id = 1 -- comment").is_err());
+        assert!(validate_lob_where_clause("id = 1 /* comment */").is_err());
+        assert!(validate_lob_where_clause("1=1) UNION SELECT x FROM y WHERE (1=1").is_err());
+        assert!(validate_lob_where_clause("id = 1)").is_err());
+        assert!(validate_lob_where_clause("name = 'unclosed").is_err());
     }
 }

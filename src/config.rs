@@ -48,10 +48,15 @@ impl ConnectionDef {
 /// 连接名 -> 密码环境变量后缀（如 `hr-dev` -> `HR_DEV`）。
 #[inline]
 pub(crate) fn env_suffix(name: &str) -> String {
-    name.to_ascii_uppercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
 }
 
 /// 密码环境变量名（如 ORA_MCP_PASSWORD_HR_DEV）。
@@ -168,20 +173,17 @@ impl ConnectionBook {
             .collect()
     }
 
-    #[inline(always)]
     pub fn get(&self, name: &str) -> Option<(&String, &ConnectionDef)> {
         self.connections.get_key_value(name)
     }
 
     /// 全量条目视图（重复检测遍历用）。
-    #[inline(always)]
     pub fn entries(&self) -> &BTreeMap<String, ConnectionDef> {
         &self.connections
     }
 
     /// 插入新连接；名称已存在返回 false 且不改动（同名替换已禁用）。
     /// 调用方（AppState::try_add_connection）在同一把写锁内先做查重。
-    #[inline]
     pub fn insert_new(&mut self, name: &str, def: ConnectionDef) -> bool {
         if self.connections.contains_key(name) {
             return false;
@@ -191,13 +193,11 @@ impl ConnectionBook {
     }
 
     /// 删除命名连接；不存在返回 false。
-    #[inline]
     pub fn remove(&mut self, name: &str) -> bool {
         self.connections.remove(name).is_some()
     }
 
     /// 更新已有命名连接；不存在返回 false 且不改动。
-    #[inline]
     pub fn update(&mut self, name: &str, def: ConnectionDef) -> bool {
         if !self.connections.contains_key(name) {
             return false;
@@ -218,11 +218,11 @@ impl ConnectionBook {
             s.push(".tmp");
             PathBuf::from(s)
         };
-        let payload = bincode::serialize(self).map_err(|e| format!("serialize: {e}"))?;
+        let mut payload = bincode::serialize(self).map_err(|e| format!("serialize: {e}"))?;
         let salt = random_salt();
-        let mut payload = payload;
         xor_keystream(&salt, &mut payload);
-        let mut bytes = Self::BINARY_MAGIC.to_vec();
+        let mut bytes = Vec::with_capacity(Self::BINARY_MAGIC.len() + salt.len() + payload.len());
+        bytes.extend_from_slice(Self::BINARY_MAGIC);
         bytes.extend_from_slice(&salt);
         bytes.extend_from_slice(&payload);
         std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -241,7 +241,6 @@ impl ConnectionBook {
 }
 
 /// 二进制所在目录（默认配置与日志的同级目录）。logging.rs 复用。
-#[inline(always)]
 pub(crate) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
 }
@@ -383,5 +382,13 @@ mod tests {
         assert_eq!(book.get("app").unwrap().1.user, "u2");
         assert!(book.remove("app"));
         assert!(book.get("app").is_none());
+    }
+
+    #[test]
+    fn env_suffix_normalization() {
+        assert_eq!(env_suffix("hr-dev.01"), "HR_DEV_01");
+        assert_eq!(env_suffix("prod_2026"), "PROD_2026");
+        assert_eq!(env_suffix(""), "");
+        assert_eq!(env_suffix("库-1"), "__1");
     }
 }

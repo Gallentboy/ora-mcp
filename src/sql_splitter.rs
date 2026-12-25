@@ -123,12 +123,12 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
             // 遇到分号
             if b == b';' {
                 flush_span(&mut current, span_start, i);
-                // 仅在必要时判定一次是否为 PL/SQL 前缀
+                // 单遍三态判定是否为 PL/SQL 前缀
                 if !collecting_plsql && !non_plsql_decided {
-                    if is_plsql_prefix(&current) {
-                        collecting_plsql = true;
-                    } else if has_decided_non_plsql(&current) {
-                        non_plsql_decided = true;
+                    match classify_plsql_prefix(&current) {
+                        PrefixKind::PlSql => collecting_plsql = true,
+                        PrefixKind::NonPlSql => non_plsql_decided = true,
+                        PrefixKind::Undecided => {}
                     }
                 }
                 if collecting_plsql {
@@ -158,12 +158,12 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
         in_line_comment = false;
         current.push('\n');
 
-        // 行尾检查一次是否触发 PL/SQL 或已确定为普通 SQL
+        // 行尾单遍判定是否触发 PL/SQL 或已确定为普通 SQL
         if !collecting_plsql && !non_plsql_decided {
-            if is_plsql_prefix(&current) {
-                collecting_plsql = true;
-            } else if has_decided_non_plsql(&current) {
-                non_plsql_decided = true;
+            match classify_plsql_prefix(&current) {
+                PrefixKind::PlSql => collecting_plsql = true,
+                PrefixKind::NonPlSql => non_plsql_decided = true,
+                PrefixKind::Undecided => {}
             }
         }
     }
@@ -195,98 +195,93 @@ fn clean_sql_stmt(sql: &str) -> String {
     s.to_string()
 }
 
-/// 检查缓冲区里的 SQL 前缀是否是 PL/SQL 声明（零堆分配）
-fn is_plsql_prefix(sql: &str) -> bool {
-    let mut words = sql_prefix_words(sql);
-    let Some(first) = words.next() else {
-        return false;
-    };
-
-    if first.eq_ignore_ascii_case("DECLARE") || first.eq_ignore_ascii_case("BEGIN") {
-        return true;
-    }
-
-    if first.eq_ignore_ascii_case("CREATE") {
-        let mut second = words.next();
-        if second.is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
-            let _ = words.next(); // "REPLACE"
-            second = words.next();
-        } else if second.is_some_and(|w| {
-            w.eq_ignore_ascii_case("EDITIONABLE") || w.eq_ignore_ascii_case("NONEDITIONABLE")
-        }) {
-            let next_word = words.next();
-            if next_word.is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
-                let _ = words.next(); // "REPLACE"
-                second = words.next();
-            } else {
-                second = next_word;
-            }
-        }
-
-        if let Some(sec) = second {
-            return sec.eq_ignore_ascii_case("PROCEDURE")
-                || sec.eq_ignore_ascii_case("FUNCTION")
-                || sec.eq_ignore_ascii_case("PACKAGE")
-                || sec.eq_ignore_ascii_case("TRIGGER")
-                || sec.eq_ignore_ascii_case("TYPE");
-        }
-    }
-
-    false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    PlSql,
+    NonPlSql,
+    Undecided,
 }
 
-/// 当缓冲区前缀已经足够判定**不可能**是 PL/SQL 块时返回 true，
-/// 之后无需再为当前语句重复扫描前缀。
-fn has_decided_non_plsql(sql: &str) -> bool {
+/// 单遍三态判定 SQL 缓冲区前缀是否为 PL/SQL 声明（零堆分配，跳过 `--` 与 `/* ... */` 注释）。
+fn classify_plsql_prefix(sql: &str) -> PrefixKind {
     let mut words = sql_prefix_words(sql);
     let Some(first) = words.next() else {
-        return false;
+        return PrefixKind::Undecided;
     };
+
     if first.eq_ignore_ascii_case("DECLARE") || first.eq_ignore_ascii_case("BEGIN") {
-        return false;
+        return PrefixKind::PlSql;
     }
     if !first.eq_ignore_ascii_case("CREATE") {
-        return true;
+        return PrefixKind::NonPlSql;
     }
-    let Some(second) = words.next() else {
-        return false;
+
+    let Some(mut obj_kw) = words.next() else {
+        return PrefixKind::Undecided;
     };
-    if second.eq_ignore_ascii_case("OR") {
+    if obj_kw.eq_ignore_ascii_case("OR") {
         let Some(_replace) = words.next() else {
-            return false;
+            return PrefixKind::Undecided;
         };
-        words.next().is_some()
-    } else if second.eq_ignore_ascii_case("EDITIONABLE")
-        || second.eq_ignore_ascii_case("NONEDITIONABLE")
+        let Some(next) = words.next() else {
+            return PrefixKind::Undecided;
+        };
+        obj_kw = next;
+    } else if obj_kw.eq_ignore_ascii_case("EDITIONABLE")
+        || obj_kw.eq_ignore_ascii_case("NONEDITIONABLE")
     {
-        let Some(next_word) = words.next() else {
-            return false;
+        let Some(next) = words.next() else {
+            return PrefixKind::Undecided;
         };
-        if next_word.eq_ignore_ascii_case("OR") {
+        if next.eq_ignore_ascii_case("OR") {
             let Some(_replace) = words.next() else {
-                return false;
+                return PrefixKind::Undecided;
             };
-            words.next().is_some()
+            let Some(after) = words.next() else {
+                return PrefixKind::Undecided;
+            };
+            obj_kw = after;
         } else {
-            true
+            obj_kw = next;
         }
+    }
+
+    if obj_kw.eq_ignore_ascii_case("PROCEDURE")
+        || obj_kw.eq_ignore_ascii_case("FUNCTION")
+        || obj_kw.eq_ignore_ascii_case("PACKAGE")
+        || obj_kw.eq_ignore_ascii_case("TRIGGER")
+        || obj_kw.eq_ignore_ascii_case("TYPE")
+    {
+        PrefixKind::PlSql
     } else {
-        true
+        PrefixKind::NonPlSql
     }
 }
 
-#[inline]
+/// 迭代 SQL 前缀词（零堆分配，跳过空白、`--` 行注释与 `/* ... */` 块注释）。
 fn sql_prefix_words(sql: &str) -> impl Iterator<Item = &str> {
-    sql.lines()
-        .map(|l| {
-            let line = l.trim();
-            if let Some(idx) = line.find("--") {
-                &line[..idx]
+    let mut rem = sql;
+    std::iter::from_fn(move || {
+        loop {
+            rem = rem.trim_start();
+            if let Some(rest) = rem.strip_prefix("--") {
+                rem = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+            } else if let Some(rest) = rem.strip_prefix("/*") {
+                rem = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
             } else {
-                line
+                break;
             }
-        })
-        .flat_map(|l| l.split_whitespace())
+        }
+        if rem.is_empty() {
+            return None;
+        }
+        let end = rem
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(rem.len());
+        let word = &rem[..end];
+        rem = &rem[end..];
+        Some(word)
+    })
 }
 
 #[cfg(test)]
@@ -344,5 +339,31 @@ mod tests {
         // 最后的 select
         assert!(stmts[5].sql.starts_with("SELECT * FROM demo_tab"));
         assert!(!stmts[5].sql.ends_with(';'));
+    }
+
+    #[test]
+    fn test_classify_plsql_prefix_and_block_comments() {
+        assert_eq!(classify_plsql_prefix("  "), PrefixKind::Undecided);
+        assert_eq!(classify_plsql_prefix("CREATE"), PrefixKind::Undecided);
+        assert_eq!(classify_plsql_prefix("CREATE OR REPLACE"), PrefixKind::Undecided);
+        assert_eq!(classify_plsql_prefix("DECLARE x NUMBER;"), PrefixKind::PlSql);
+        assert_eq!(classify_plsql_prefix("BEGIN NULL; END;"), PrefixKind::PlSql);
+        assert_eq!(
+            classify_plsql_prefix("/* header */ CREATE OR REPLACE PROCEDURE p IS"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE EDITIONABLE OR REPLACE FUNCTION f RETURN NUMBER"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE NONEDITIONABLE PACKAGE pkg IS"),
+            PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE TABLE t (id NUMBER)"),
+            PrefixKind::NonPlSql
+        );
+        assert_eq!(classify_plsql_prefix("SELECT 1 FROM dual"), PrefixKind::NonPlSql);
     }
 }

@@ -73,7 +73,6 @@ impl AppState {
         self.read_only
     }
 
-    #[inline(always)]
     pub fn list_connections(&self, filter: Option<&str>) -> Vec<ConnectionSummary> {
         self.book.read().unwrap_or_else(|e| e.into_inner()).list(filter)
     }
@@ -264,16 +263,17 @@ impl AppState {
     }
 
     /// 幂等复用检查：若目标连接已在多会话表中打开且 ping 健康，将其设为活跃会话并直接复用。
+    /// 锁内仅克隆廉价的 `Db`（内部 `Arc`）与 `banner`，网络 IO 在锁外执行，避免阻塞写锁。
     pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {
-        let (banner, info) = {
+        let (db, banner) = {
             let guard = self.sessions.read().await;
             let session = guard.sessions.get(name)?;
-            if session.db.ping().await.is_err() {
-                return None;
-            }
-            let info = session.db.session_info().await.ok()?;
-            (session.banner.clone(), info)
+            (session.db.clone(), session.banner.clone())
         };
+        if db.ping().await.is_err() {
+            return None;
+        }
+        let info = db.session_info().await.ok()?;
         let mut mgr = self.sessions.write().await;
         if mgr.sessions.contains_key(name) {
             mgr.active = Some(name.to_string());
@@ -345,7 +345,7 @@ impl AppState {
             out.push(ActiveSessionSummary {
                 connection_name: name.clone(),
                 is_active: guard.active.as_deref() == Some(name.as_str()),
-                in_transaction: s.db.in_tx().await,
+                in_transaction: s.db.in_tx(),
                 connected_since: s.connected_at.to_rfc3339(),
                 database_banner: s.banner.clone(),
                 pool: s.db.pool_stats(),
