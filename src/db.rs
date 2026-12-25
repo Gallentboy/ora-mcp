@@ -317,31 +317,46 @@ impl Db {
             // 事务路径：超时直接销毁 tx_conn 并重置 in_tx_flag，避免失步连接污染后续语句
             if self.in_tx() {
                 let mut guard = self.tx_conn.lock().await;
-                if let Some(mut conn) = guard.take() {
-                    let res = tokio::time::timeout(
-                        dur,
-                        run_query_on_conn(&mut conn, sql, bind_params, max_rows),
-                    )
-                    .await;
-                    match res {
-                        Ok(Ok(qr)) => {
-                            *guard = Some(conn);
-                            return Ok(qr);
-                        }
-                        Ok(Err(e)) => {
-                            if is_broken_wire(&e) {
+                if let Some(conn) = guard.take() {
+                    struct TxConnDropGuard<'a> {
+                        conn: Option<deadpool::managed::Object<ConnManager>>,
+                        in_tx_flag: &'a std::sync::atomic::AtomicBool,
+                    }
+                    impl Drop for TxConnDropGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(conn) = self.conn.take() {
                                 let _raw = deadpool::managed::Object::take(conn);
                                 self.in_tx_flag
                                     .store(false, std::sync::atomic::Ordering::Release);
-                            } else {
-                                *guard = Some(conn);
+                            }
+                        }
+                    }
+
+                    let mut tx_guard = TxConnDropGuard {
+                        conn: Some(conn),
+                        in_tx_flag: &self.in_tx_flag,
+                    };
+                    let res = if let Some(conn_ref) = tx_guard.conn.as_mut() {
+                        tokio::time::timeout(
+                            dur,
+                            run_query_on_conn(conn_ref, sql, &bind_params, max_rows),
+                        )
+                        .await
+                    } else {
+                        return Err(DbError::Sql("transaction connection unavailable".into()));
+                    };
+                    match res {
+                        Ok(Ok(qr)) => {
+                            *guard = tx_guard.conn.take();
+                            return Ok(qr);
+                        }
+                        Ok(Err(e)) => {
+                            if !is_broken_wire(&e) {
+                                *guard = tx_guard.conn.take();
                             }
                             return Err(db_error_from(e));
                         }
                         Err(_) => {
-                            let _raw = deadpool::managed::Object::take(conn);
-                            self.in_tx_flag
-                                .store(false, std::sync::atomic::Ordering::Release);
                             return Err(DbError::Sql(format!(
                                 "query timed out after {clamped}s (transaction connection reset)"
                             )));
@@ -352,7 +367,7 @@ impl Db {
 
             // 非事务路径：借出连接后用 timeout 包裹；超时则 Object::take 销毁连接不归还池
             let mut conn = self.checkout_raw().await.map_err(db_error_from)?;
-            match tokio::time::timeout(dur, run_query_on_conn(&mut conn, sql, bind_params, max_rows))
+            match tokio::time::timeout(dur, run_query_on_conn(&mut conn, sql, &bind_params, max_rows))
                 .await
             {
                 Ok(res) => res.map_err(db_error_from),
@@ -396,14 +411,27 @@ impl Db {
         };
         let want_output = capture_output && is_plsql;
 
-        // 若处于显式事务中：在事务专属连接上执行且不自动提交，也不做断线重试
+        // 若处于显式事务中：在事务专属连接上执行且不自动提交，也不做断线重试；
+        // 若遇传输层断线则销毁死连接并重置 in_tx_flag。
         {
             let mut guard = self.tx_conn.lock().await;
-            if let Some(conn) = guard.as_mut() {
+            if let Some(mut conn) = guard.take() {
                 if want_output {
                     let _ = conn.exec("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;").await;
                 }
-                let mut rs = conn.query(sql).await.map_err(db_error_from)?;
+                let mut rs = match conn.query(sql).await {
+                    Ok(rs) => rs,
+                    Err(e) => {
+                        if is_broken_wire(&e) {
+                            let _raw = deadpool::managed::Object::take(conn);
+                            self.in_tx_flag
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        } else {
+                            *guard = Some(conn);
+                        }
+                        return Err(db_error_from(e));
+                    }
+                };
                 let affected = rs.rows_affected();
                 let implicit_rows = if rs.has_implicit() {
                     drain_implicit_results(&mut rs, 200).await
@@ -412,10 +440,11 @@ impl Db {
                 };
                 let _ = rs.close().await;
                 let dbms_output = if want_output {
-                    drain_dbms_output(conn, 500).await
+                    drain_dbms_output(&mut conn, 500).await
                 } else {
                     Vec::new()
                 };
+                *guard = Some(conn);
                 drop(guard);
                 if let Some(unit_name) = extract_program_unit_name(sql) {
                     let errors = self.fetch_user_errors(&unit_name).await?;
@@ -1128,7 +1157,6 @@ impl Db {
     }
 
     /// 关闭整个池（活跃连接用完后丢弃，不再新建）。
-    #[inline(always)]
     pub fn close(&self) {
         self.pool.close();
     }
@@ -1143,24 +1171,31 @@ impl Db {
     ) -> Result<QueryResult, DbError> {
         {
             let mut guard = self.tx_conn.lock().await;
-            if let Some(conn) = guard.as_mut() {
-                return run_query_on_conn(conn, sql, params, max_rows)
-                    .await
-                    .map_err(db_error_from);
+            if let Some(mut conn) = guard.take() {
+                let res = run_query_on_conn(&mut conn, sql, &params, max_rows).await;
+                match res {
+                    Ok(qr) => {
+                        *guard = Some(conn);
+                        return Ok(qr);
+                    }
+                    Err(e) => {
+                        if is_broken_wire(&e) {
+                            let _raw = deadpool::managed::Object::take(conn);
+                            self.in_tx_flag
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        } else {
+                            *guard = Some(conn);
+                        }
+                        return Err(db_error_from(e));
+                    }
+                }
             }
         }
-        let mut params_opt = Some(params);
-        let mut attempts_left = WIRE_RETRY_ATTEMPTS;
+        let params_ref = &params;
         self.retry_on_wire(|| {
-            let cur_params = if attempts_left <= 1 {
-                params_opt.take().unwrap_or_default()
-            } else {
-                params_opt.as_ref().cloned().unwrap_or_default()
-            };
-            attempts_left = attempts_left.saturating_sub(1);
             Box::pin(async move {
                 let mut conn = self.checkout_raw().await?;
-                run_query_on_conn(&mut conn, sql, cur_params, max_rows).await
+                run_query_on_conn(&mut conn, sql, params_ref, max_rows).await
             })
         })
         .await
@@ -1170,13 +1205,13 @@ impl Db {
 async fn run_query_on_conn(
     conn: &mut ora_async::Conn,
     sql: &str,
-    params: Vec<ora_async::BindParam>,
+    params: &[ora_async::BindParam],
     max_rows: usize,
 ) -> Result<QueryResult, ora_async::Error> {
     let mut rs = if params.is_empty() {
         conn.query(sql).await?
     } else {
-        conn.query_with_params(sql, params).await?
+        conn.query_with_params_ref(sql, params).await?
     };
 
     let columns = rs
@@ -1380,7 +1415,6 @@ fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<DsnTarget>), DbError> {
 }
 
 /// host/service 名仅允许字母数字与 . - _（拒绝空格、感叹号等垃圾输入）。
-#[inline(always)]
 fn is_host_like(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -1398,31 +1432,79 @@ fn is_valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
 }
 
-/// 校验 `read_lob_chunk` 的 `where_clause`，阻止分号、注释、括号逃逸与 `UNION` 注入。
+/// 校验 `read_lob_chunk` 的 `where_clause`，在单遍扫描中跳过单引号字符串字面量，
+/// 阻止引号外的分号、注释、括号逃逸与 `UNION`/`SELECT`/`INTERSECT`/`MINUS` 注入。
 fn validate_lob_where_clause(cond: &str) -> Result<(), DbError> {
     if cond.is_empty() {
         return Err(DbError::Sql("where_clause must not be empty".into()));
     }
-    if cond.contains(';') || cond.contains("--") || cond.contains("/*") || cond.contains("*/") {
-        return Err(DbError::Sql(
-            "where_clause must not contain `;` or SQL comments".into(),
-        ));
-    }
     let mut depth = 0i32;
     let mut in_quote = false;
+    let mut tok_start: Option<usize> = None;
     let bytes = cond.as_bytes();
     let mut i = 0;
+
+    let check_tok = |start: usize, end: usize| -> Result<(), DbError> {
+        let tok = &bytes[start..end];
+        for kw in ["UNION", "SELECT", "INTERSECT", "MINUS"] {
+            if tok.eq_ignore_ascii_case(kw.as_bytes()) {
+                return Err(DbError::Sql(format!(
+                    "where_clause must not contain `{kw}` keyword"
+                )));
+            }
+        }
+        Ok(())
+    };
+
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                if in_quote && bytes.get(i + 1) == Some(&b'\'') {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 1;
                 } else {
-                    in_quote = !in_quote;
+                    in_quote = false;
                 }
             }
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => {
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            if tok_start.is_none() {
+                tok_start = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(start) = tok_start.take() {
+            check_tok(start, i)?;
+        }
+
+        match b {
+            b'\'' => in_quote = true,
+            b';' => {
+                return Err(DbError::Sql(
+                    "where_clause must not contain `;` or SQL comments".into(),
+                ));
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                return Err(DbError::Sql(
+                    "where_clause must not contain `;` or SQL comments".into(),
+                ));
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                return Err(DbError::Sql(
+                    "where_clause must not contain `;` or SQL comments".into(),
+                ));
+            }
+            b'*' if bytes.get(i + 1) == Some(&b'/') => {
+                return Err(DbError::Sql(
+                    "where_clause must not contain `;` or SQL comments".into(),
+                ));
+            }
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth < 0 {
                     return Err(DbError::Sql(
@@ -1434,21 +1516,13 @@ fn validate_lob_where_clause(cond: &str) -> Result<(), DbError> {
         }
         i += 1;
     }
+    if let Some(start) = tok_start {
+        check_tok(start, bytes.len())?;
+    }
     if in_quote || depth != 0 {
         return Err(DbError::Sql(
             "where_clause has unbalanced quotes or parentheses".into(),
         ));
-    }
-    let upper = cond.to_ascii_uppercase();
-    for kw in ["UNION", "SELECT", "INTERSECT", "MINUS"] {
-        if upper
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok == kw)
-        {
-            return Err(DbError::Sql(format!(
-                "where_clause must not contain `{kw}` keyword"
-            )));
-        }
     }
     Ok(())
 }
@@ -1640,6 +1714,7 @@ fn spawn_heartbeat(pool: Pool<ConnManager>) {
 
 /// 传输层断线判定：这类失败换新连接重试是安全的；
 /// 服务器错误（ORA-xxx）/认证错误是确定性失败，不重试。
+#[inline]
 fn is_broken_wire(e: &ora_async::Error) -> bool {
     matches!(
         e,
@@ -1704,14 +1779,14 @@ async fn drain_implicit_results(
 /// 循环调用 `DBMS_OUTPUT.GET_LINE(:1, :2)` 读取缓冲行，出错优雅停止不阻断主语句结果。
 async fn drain_dbms_output(conn: &mut ora_async::Conn, max_lines: usize) -> Vec<String> {
     use ora_async::{BindParam, OracleValue, TnsType};
+    let params = [
+        BindParam::output(TnsType::Varchar, 4000),
+        BindParam::output(TnsType::Number, 22),
+    ];
     let mut lines = Vec::new();
     for _ in 0..max_lines {
-        let params = vec![
-            BindParam::output(TnsType::Varchar, 4000),
-            BindParam::output(TnsType::Number, 22),
-        ];
         let Ok((_, outputs)) = conn
-            .exec_with_outputs("BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;", params)
+            .exec_with_outputs_ref("BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;", &params)
             .await
         else {
             break;
@@ -1973,11 +2048,16 @@ mod tests {
         assert!(validate_lob_where_clause("id = :1").is_ok());
         assert!(validate_lob_where_clause("id = :1 AND code = 'O''Brien'").is_ok());
         assert!(validate_lob_where_clause("(id = :1 OR id = :2)").is_ok());
+        assert!(validate_lob_where_clause("status = 'SELECT'").is_ok());
+        assert!(validate_lob_where_clause("key = 'a;b' AND tag = 'foo--bar'").is_ok());
+        assert!(validate_lob_where_clause("MY_UNION_COL = 1").is_ok());
         assert!(validate_lob_where_clause("").is_err());
         assert!(validate_lob_where_clause("id = 1; DROP TABLE x").is_err());
         assert!(validate_lob_where_clause("id = 1 -- comment").is_err());
         assert!(validate_lob_where_clause("id = 1 /* comment */").is_err());
-        assert!(validate_lob_where_clause("1=1) UNION SELECT x FROM y WHERE (1=1").is_err());
+        assert!(validate_lob_where_clause("1=1) uNiOn Select x FROM y WHERE (1=1").is_err());
+        assert!(validate_lob_where_clause("id = 1 AND a = 1 intersect b = 2").is_err());
+        assert!(validate_lob_where_clause("id = 1 MINUS id = 2").is_err());
         assert!(validate_lob_where_clause("id = 1)").is_err());
         assert!(validate_lob_where_clause("name = 'unclosed").is_err());
     }

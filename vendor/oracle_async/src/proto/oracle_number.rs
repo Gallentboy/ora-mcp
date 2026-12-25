@@ -33,6 +33,28 @@ fn push_i8_digits(out: &mut String, v: i8) {
     }
 }
 
+#[inline]
+fn decode_raw_digits(b: &[u8], positive: bool, out: &mut [i8]) -> usize {
+    if positive {
+        out[0] = (b[0] & 0x7F).wrapping_sub(65) as i8;
+        for (dst, &byte) in out[1..].iter_mut().zip(&b[1..]) {
+            *dst = byte.wrapping_sub(1) as i8;
+        }
+        b.len()
+    } else {
+        let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
+            b.len()
+        } else {
+            b.len().saturating_sub(1)
+        };
+        out[0] = (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8;
+        for (dst, &byte) in out[1..].iter_mut().zip(&b[1..actual_len]) {
+            *dst = (101u8.wrapping_sub(byte)) as i8;
+        }
+        actual_len
+    }
+}
+
 /// Convert Oracle internal NUMBER bytes into a standard ASCII numeric string.
 pub fn decode_number(b: &[u8]) -> Result<String> {
     if b.is_empty() {
@@ -52,47 +74,12 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     let mut stack_data = [0i8; 22];
     let mut heap_data: Vec<i8>;
     let data: &[i8] = if b.len() <= stack_data.len() {
-        let mut len = 0;
-        if positive {
-            stack_data[len] = (b[0] & 0x7F).wrapping_sub(65) as i8;
-            len += 1;
-            for &byte in &b[1..] {
-                stack_data[len] = byte.wrapping_sub(1) as i8;
-                len += 1;
-            }
-        } else {
-            let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
-                b.len()
-            } else {
-                b.len().saturating_sub(1)
-            };
-            stack_data[len] = (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8;
-            len += 1;
-            for &byte in &b[1..actual_len] {
-                stack_data[len] = (101u8.wrapping_sub(byte)) as i8;
-                len += 1;
-            }
-        }
+        let len = decode_raw_digits(b, positive, &mut stack_data);
         &stack_data[..len]
     } else {
-        heap_data = Vec::with_capacity(b.len());
-        if positive {
-            heap_data.push((b[0] & 0x7F).wrapping_sub(65) as i8);
-            for &byte in &b[1..] {
-                heap_data.push(byte.wrapping_sub(1) as i8);
-            }
-        } else {
-            let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
-                b.len()
-            } else {
-                b.len().saturating_sub(1)
-            };
-            heap_data.push((((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8);
-            for &byte in &b[1..actual_len] {
-                heap_data.push((101u8.wrapping_sub(byte)) as i8);
-            }
-        }
-        &heap_data
+        heap_data = vec![0i8; b.len()];
+        let len = decode_raw_digits(b, positive, &mut heap_data);
+        &heap_data[..len]
     };
 
     let mut exponent = data[0] as i32;

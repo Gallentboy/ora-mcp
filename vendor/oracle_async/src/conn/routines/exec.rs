@@ -35,7 +35,7 @@ pub struct ExecRoutine<'a> {
     pub is_select: bool,
     pub prefetch_rows: u32,
     /// 绑定参数（空 = 无绑定，走原有内联路径）
-    pub params: Vec<super::bind::BindParam>,
+    pub params: std::borrow::Cow<'a, [super::bind::BindParam]>,
     /// 自动提交（DML/PLSQL 时置 exeOp 的 0x100 位，go-ora autoCommit）
     pub auto_commit: bool,
 }
@@ -46,7 +46,7 @@ impl<'a> ExecRoutine<'a> {
             sql,
             is_select,
             prefetch_rows,
-            params: Vec::new(),
+            params: std::borrow::Cow::Borrowed(&[]),
             auto_commit: false,
         }
     }
@@ -63,7 +63,23 @@ impl<'a> ExecRoutine<'a> {
             sql,
             is_select,
             prefetch_rows,
-            params,
+            params: std::borrow::Cow::Owned(params),
+            auto_commit: false,
+        }
+    }
+
+    /// 带借用绑定参数切片构造（零克隆路径）
+    pub fn with_params_ref(
+        sql: &'a str,
+        is_select: bool,
+        prefetch_rows: u32,
+        params: &'a [super::bind::BindParam],
+    ) -> Self {
+        Self {
+            sql,
+            is_select,
+            prefetch_rows,
+            params: std::borrow::Cow::Borrowed(params),
             auto_commit: false,
         }
     }

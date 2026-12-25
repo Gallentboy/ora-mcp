@@ -40,8 +40,11 @@ pub(crate) fn oracle_error_text(code: i32) -> Option<OracleErrorText> {
 /// 残余实参（占位符耗尽后剩下的 arguments，仍具定位价值）。
 fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> String {
     use std::fmt::Write as _;
-    let (message, rest) = substitute_placeholders(text.message, args);
-    let mut out = format!("ORA-{code:05}：{message}");
+    let mut out = String::with_capacity(
+        16 + text.message.len() + text.cause.len() + text.action.len() + args.len() * 8,
+    );
+    let _ = write!(out, "ORA-{code:05}：");
+    let rest = write_substituted_placeholders(&mut out, text.message, args);
     if !text.cause.is_empty() {
         out.push_str("\n原因：");
         out.push_str(text.cause);
@@ -63,24 +66,26 @@ fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> Stri
     out
 }
 
-/// 把译文里的占位符替换为服务器实参。
+/// 把译文里的占位符替换为服务器实参并直接写入 `out`，返回未被消费的残余实参切片。
 ///
 /// 数据源的机器翻译把 Oracle 原文的 `%s` 写成了字面 "string"
 ///（6274 条，如 ORA-00001 `违反了唯一约束 (string.string)`）；而服务器的
 /// arguments 数组恰好按占位符出现顺序传回实参——按洞逐个填入即可还原
 /// 真实消息（如 `(AP_FAP.TAP_PK)`）。洞多于实参时剩余洞保留 "string" 原样
 ///（说明服务器没传全）；实参多于洞时剩余实参由调用方追加，不丢信息。
-fn substitute_placeholders<'a>(
-    message: &'a str,
+fn write_substituted_placeholders<'a>(
+    out: &mut String,
+    message: &str,
     args: &'a [String],
-) -> (std::borrow::Cow<'a, str>, &'a [String]) {
+) -> &'a [String] {
     if args.is_empty() {
-        return (std::borrow::Cow::Borrowed(message), args);
+        out.push_str(message);
+        return args;
     }
     let Some(first_pos) = message.find("string") else {
-        return (std::borrow::Cow::Borrowed(message), args);
+        out.push_str(message);
+        return args;
     };
-    let mut out = String::with_capacity(message.len() + args.len() * 8);
     out.push_str(&message[..first_pos]);
     let mut rem = &message[first_pos..];
     let mut used = 0;
@@ -95,7 +100,7 @@ fn substitute_placeholders<'a>(
         rem = &rem[pos + "string".len()..];
     }
     out.push_str(rem);
-    (std::borrow::Cow::Owned(out), &args[used..])
+    &args[used..]
 }
 
 /// 服务器错误（ORA 码 + 原文）→ 展示文案。
@@ -335,6 +340,15 @@ mod tests {
         );
         assert!(out.contains("应为 CHAR，却得到 NUMBER"), "got: {out}");
         assert!(out.contains("EXTRA"), "got: {out}");
+    }
+
+    #[test]
+    fn fewer_arguments_leave_remaining_placeholder() {
+        let out = server_text(
+            932,
+            "Message 932 not found; No message file; arguments: [\"CHAR\"]",
+        );
+        assert!(out.contains("应为 CHAR，却得到 string"), "got: {out}");
     }
 
     /// 服务器原文可读（如 JDBC/正常库）：保留原文 + 追加中文解释。

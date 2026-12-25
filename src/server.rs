@@ -966,7 +966,6 @@ pub struct QueryArgs {
 }
 
 impl QueryArgs {
-    #[inline(always)]
     fn effective_max_rows(&self) -> usize {
         self.max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS)
     }

@@ -34,8 +34,9 @@ impl<'a> TtcReader<'a> {
                 self.buf.remaining()
             )));
         }
-        let mut out = vec![0u8; length];
-        self.buf.copy_to_slice(&mut out);
+        let mut out = Vec::with_capacity(length);
+        out.extend_from_slice(&self.buf[..length]);
+        self.buf.advance(length);
         Ok(out)
     }
 
@@ -84,20 +85,22 @@ impl<'a> TtcReader<'a> {
         Ok(ret)
     }
 
+    #[inline]
     pub fn get_int(&mut self, size: usize, compress: bool, big_endian: bool) -> Result<i32> {
         let val = self.get_int64(size, compress, big_endian)?;
         Ok(val as i32)
     }
 
     pub fn get_null_term_string(&mut self, max_len: usize) -> Result<String> {
-        let mut bytes = Vec::new();
-        while self.buf.has_remaining() && bytes.len() < max_len {
-            let b = self.buf.get_u8();
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-        }
+        let limit = self.buf.remaining().min(max_len);
+        let slice = &self.buf[..limit];
+        let (copy_len, advance_len) = match slice.iter().position(|&b| b == 0) {
+            Some(pos) => (pos, pos + 1),
+            None => (limit, limit),
+        };
+        let mut bytes = Vec::with_capacity(copy_len);
+        bytes.extend_from_slice(&slice[..copy_len]);
+        self.buf.advance(advance_len);
         Ok(bytes_to_string_lossy(bytes))
     }
 
