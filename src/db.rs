@@ -89,9 +89,13 @@ pub enum ExecOutcome {
     DdlOk,
     /// INSERT/UPDATE/DELETE/MERGE（已提交）。
     RowsAffected { count: u64 },
-    /// 匿名 PLSQL 块（已提交）。
-    /// 驱动公共 API 拿不到 OUT 参数，DBMS_OUTPUT 暂无法捕获，恒为空。
-    Plsql { dbms_output: Vec<String> },
+    /// 匿名 PLSQL 块（无显式事务时已提交）。
+    /// `capture_output: true` 时尝试经 `DBMS_OUTPUT.GET_LINE` 读取缓冲（最多 500 行）。
+    Plsql {
+        dbms_output: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        implicit_rows: Vec<Value>,
+    },
 }
 
 /// 单元格文本/二进制的截断上限（保护 LLM 上下文窗口）。
@@ -304,19 +308,47 @@ impl Db {
     /// **提交阶段**断线不自动重试：提交可能已生效，盲目重发会重复执行；
     /// 此时返回"提交状态未知"错误，让 LLM/用户重新查询确认。
     pub async fn execute(&self, sql: &str) -> Result<ExecOutcome, DbError> {
+        self.execute_with_options(sql, false).await
+    }
+
+    /// 执行写操作；`capture_output = true` 且为 PL/SQL 块时自动开启并读取 `DBMS_OUTPUT` 缓冲。
+    pub async fn execute_with_options(
+        &self,
+        sql: &str,
+        capture_output: bool,
+    ) -> Result<ExecOutcome, DbError> {
         if is_readonly_stmt(sql) {
             return Err(DbError::Sql(
                 "read-only statement: use the `query` tool for SELECT/WITH".into(),
             ));
         }
 
+        let is_plsql = {
+            let w = first_word(sql);
+            w.eq_ignore_ascii_case("BEGIN") || w.eq_ignore_ascii_case("DECLARE")
+        };
+        let want_output = capture_output && is_plsql;
+
         // 若处于显式事务中：在事务专属连接上执行且不自动提交，也不做断线重试
         {
             let mut guard = self.tx_conn.lock().await;
             if let Some(conn) = guard.as_mut() {
+                if want_output {
+                    let _ = conn.exec("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;").await;
+                }
                 let mut rs = conn.query(sql).await.map_err(db_error_from)?;
                 let affected = rs.rows_affected();
+                let implicit_rows = if rs.has_implicit() {
+                    drain_implicit_results(&mut rs, 200).await
+                } else {
+                    Vec::new()
+                };
                 let _ = rs.close().await;
+                let dbms_output = if want_output {
+                    drain_dbms_output(conn, 500).await
+                } else {
+                    Vec::new()
+                };
                 drop(guard);
                 if let Some(unit_name) = extract_program_unit_name(sql) {
                     let errors = self.fetch_user_errors(&unit_name).await?;
@@ -324,31 +356,49 @@ impl Db {
                         return Err(DbError::Compile(errors));
                     }
                 }
-                return Ok(classify_exec(sql, affected));
+                return Ok(classify_exec_with_outputs(
+                    sql,
+                    affected,
+                    dbms_output,
+                    implicit_rows,
+                ));
             }
         }
 
-        // Ok(Ok(n)) = 语句+提交成功；Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
+        // Ok(Ok((n, out, implicit))) = 语句+提交成功；Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
         // Err(e) = 语句阶段失败（断线则换连接重试）
         let outcome = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
+                    if want_output {
+                        let _ = conn.exec("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;").await;
+                    }
                     // query() 当万能入口：列空 = 非查询语句，rows_affected() 有效
                     let mut rs = conn.query(sql).await?;
                     let affected = rs.rows_affected();
+                    let implicit_rows = if rs.has_implicit() {
+                        drain_implicit_results(&mut rs, 200).await
+                    } else {
+                        Vec::new()
+                    };
                     let _ = rs.close().await;
+                    let dbms_output = if want_output {
+                        drain_dbms_output(&mut conn, 500).await
+                    } else {
+                        Vec::new()
+                    };
                     // 驱动默认不自动提交：DML/PLSQL 显式提交，DDL 隐式提交、再 commit 无害
                     match conn.commit().await {
-                        Ok(()) => Ok(Ok(affected)),
+                        Ok(()) => Ok(Ok((affected, dbms_output, implicit_rows))),
                         Err(e) => Ok(Err(e.to_string())),
                     }
                 })
             })
             .await?;
 
-        let affected = match outcome {
-            Ok(n) => n,
+        let (affected, dbms_output, implicit_rows) = match outcome {
+            Ok(tuple) => tuple,
             Err(commit_err) => {
                 return Err(DbError::Sql(format!(
                     "语句已执行，但提交阶段连接中断（{commit_err}）。\
@@ -365,7 +415,12 @@ impl Db {
             }
         }
 
-        Ok(classify_exec(sql, affected))
+        Ok(classify_exec_with_outputs(
+            sql,
+            affected,
+            dbms_output,
+            implicit_rows,
+        ))
     }
 
     /// 列出 schema 对象（user_objects / all_objects），filter 为 LIKE 模式（绑定参数防注入）。
@@ -1358,8 +1413,13 @@ fn db_error_from(e: ora_async::Error) -> DbError {
     DbError::Sql(driver_err_text(e))
 }
 
-/// 按首关键词分类写操作结果。
-fn classify_exec(sql: &str, affected: u64) -> ExecOutcome {
+/// 按首关键词分类写操作结果，并携带 PL/SQL 输出与隐式结果集。
+fn classify_exec_with_outputs(
+    sql: &str,
+    affected: u64,
+    dbms_output: Vec<String>,
+    implicit_rows: Vec<Value>,
+) -> ExecOutcome {
     let w = first_word(sql);
     if w.eq_ignore_ascii_case("INSERT")
         || w.eq_ignore_ascii_case("UPDATE")
@@ -1369,11 +1429,63 @@ fn classify_exec(sql: &str, affected: u64) -> ExecOutcome {
         ExecOutcome::RowsAffected { count: affected }
     } else if w.eq_ignore_ascii_case("BEGIN") || w.eq_ignore_ascii_case("DECLARE") {
         ExecOutcome::Plsql {
-            dbms_output: Vec::new(),
+            dbms_output,
+            implicit_rows,
         }
     } else {
         ExecOutcome::DdlOk
     }
+}
+
+/// 排空 PL/SQL 隐式结果集（`DBMS_SQL.RETURN_RESULT`），最多收集 `max_rows` 行。
+async fn drain_implicit_results(
+    rs: &mut ora_async::QueryResult<'_>,
+    max_rows: usize,
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    while rows.len() < max_rows {
+        match rs.next_row().await {
+            Ok(Some(row)) => {
+                let vals: Vec<Value> = row.take_values().into_iter().map(value_to_json).collect();
+                rows.push(Value::Array(vals));
+            }
+            _ => break,
+        }
+    }
+    rows
+}
+
+/// 循环调用 `DBMS_OUTPUT.GET_LINE(:1, :2)` 读取缓冲行，出错优雅停止不阻断主语句结果。
+async fn drain_dbms_output(conn: &mut ora_async::Conn, max_lines: usize) -> Vec<String> {
+    use ora_async::{BindParam, OracleValue, TnsType};
+    let mut lines = Vec::new();
+    for _ in 0..max_lines {
+        let params = vec![
+            BindParam::output(TnsType::Varchar, 4000),
+            BindParam::output(TnsType::Number, 22),
+        ];
+        let Ok((_, outputs)) = conn
+            .exec_with_outputs("BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;", params)
+            .await
+        else {
+            break;
+        };
+        let status = match outputs.get(1) {
+            Some(OracleValue::Int(i)) => *i,
+            Some(OracleValue::Number(d)) => d.to_string().parse::<i64>().unwrap_or(1),
+            _ => 1,
+        };
+        if status != 0 {
+            break;
+        }
+        let line = match outputs.first() {
+            Some(OracleValue::Text(s)) => s.clone(),
+            Some(OracleValue::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        lines.push(line);
+    }
+    lines
 }
 
 /// OracleValue → JSON 值（对 LLM 上下文友好：NUMBER 保精度转字符串、大文本截断）。

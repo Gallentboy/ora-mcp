@@ -108,3 +108,20 @@ impl Queryable for Conn {
         Ok(resp.rows_affected)
     }
 }
+
+impl Conn {
+    /// 带绑定参数执行并返回 OUT/INOUT 出参值（供 `DBMS_OUTPUT.GET_LINE` 等 PL/SQL 调用使用）。
+    pub async fn exec_with_outputs(
+        &mut self,
+        query: &str,
+        params: Vec<crate::conn::routines::bind::BindParam>,
+    ) -> Result<(u64, Vec<OracleValue>)> {
+        crate::conn::routines::bind::validate_param_count(query, &params)?;
+        let mut routine = ExecRoutine::with_params(query, false, 0, params);
+        let resp = routine.call(self).await?;
+        for ic in &resp.implicit {
+            let _ = self.close_cursor(ic.cursor_id).await;
+        }
+        Ok((resp.rows_affected, resp.output_values))
+    }
+}

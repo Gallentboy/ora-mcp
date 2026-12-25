@@ -438,7 +438,7 @@ impl OraMcp {
     /// committed automatically. For stored program units (procedure/function/package/
     /// trigger/view) compiler errors from USER_ERRORS are reported. DBMS_OUTPUT is not
     /// captured.
-    #[tool(description = "Execute DDL, DML, or an anonymous PLSQL block against the connected database (auto-committed on success; compiler errors reported). Read-only queries must use `query`.")]
+    #[tool(description = "Execute DDL, DML, or an anonymous PLSQL block against the connected database (auto-committed when no explicit transaction is active; compiler errors reported). Set `capture_output: true` to read DBMS_OUTPUT lines.")]
     async fn execute_sql(
         &self,
         Parameters(args): Parameters<ExecuteSqlArgs>,
@@ -456,9 +456,10 @@ impl OraMcp {
             OneLine(&args.sql, 120)
         );
         let in_tx = session.db().in_tx().await;
+        let capture_output = args.capture_output.unwrap_or(false);
         let outcome = session
             .db()
-            .execute(&args.sql)
+            .execute_with_options(&args.sql, capture_output)
             .await
             .map_err(DbError::into_mcp)?;
         Ok(text_result(match outcome {
@@ -466,8 +467,15 @@ impl OraMcp {
             ExecOutcome::RowsAffected { count } => {
                 json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": !in_tx })
             }
-            ExecOutcome::Plsql { dbms_output } => {
-                json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": !in_tx })
+            ExecOutcome::Plsql {
+                dbms_output,
+                implicit_rows,
+            } => {
+                if implicit_rows.is_empty() {
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": !in_tx })
+                } else {
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "implicit_rows": implicit_rows, "committed": !in_tx })
+                }
             }
         }))
     }
@@ -925,6 +933,8 @@ impl QueryArgs {
 pub struct ExecuteSqlArgs {
     /// The statement to execute: DDL, DML, or an anonymous PLSQL block.
     pub sql: String,
+    /// If true and executing a PL/SQL block, enable and drain `DBMS_OUTPUT` lines (default false).
+    pub capture_output: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

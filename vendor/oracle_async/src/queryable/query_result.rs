@@ -52,6 +52,12 @@ impl<'a> QueryResult<'a> {
         self.cursor_id
     }
 
+    /// 是否存在待接续的隐式结果集（Msg 27 / `DBMS_SQL.RETURN_RESULT`）。
+    #[inline]
+    pub fn has_implicit(&self) -> bool {
+        !self.implicit.is_empty()
+    }
+
     /// Abort query execution by sending a TNS Break Marker packet.
     pub async fn break_connection(&mut self) -> Result<()> {
         self.conn.break_connection().await

@@ -24,7 +24,7 @@
 | `sessions_list` | 列出全部已打开的多连接会话、活跃标记、事务状态与连接池指标 |
 | `connection_stats` | **查询连接与池状态**：同时汇报客户端池指标与 Oracle 服务端会话指标 |
 | `query` | 只读查询（SELECT/WITH，自动跳过前导注释），支持位置绑定参数 `params`（`:1`, `:2`, ...）与 `timeout_secs` 超时保护 |
-| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（无显式事务时自动提交，事务内返回 `committed: false`）；程序单元编译自动精准定位 `USER_ERRORS`（只读模式下拒绝） |
+| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（无显式事务时自动提交，事务内返回 `committed: false`）；支持 `capture_output: true` 读取 `DBMS_OUTPUT` 与返回隐式结果集 `implicit_rows`；程序单元编译自动定位 `USER_ERRORS`（只读模式下拒绝） |
 | `begin_tx` | 开启显式事务（独占一条连接禁用自动提交，直到 `commit` 或 `rollback`） |
 | `commit` | 提交当前显式事务并归还连接至池 |
 | `rollback` | 回滚当前显式事务并归还连接至池 |
