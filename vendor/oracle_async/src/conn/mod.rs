@@ -353,33 +353,12 @@ impl Conn {
 
     /// 动态读取 CLR 变长字节流（含 0xFE 分块形态），逐段 peek 按需补包。
     pub async fn read_clr(&mut self) -> Result<Option<Vec<u8>>> {
-        self.ensure_in_buffer(1).await?;
-        let first = self.in_buffer[0];
-        if first == 0 || first == 0xFF || first == 0xFD {
-            self.in_buffer.advance(1);
-            return Ok(None);
-        }
-        if first != 0xFE {
-            self.ensure_in_buffer(1 + first as usize).await?;
-            let mut r = TtcReader::new(&mut self.in_buffer);
-            return r.get_clr();
-        }
-        // 分块形态：0xFE + (块长 + 块数据)* + 0
-        self.in_buffer.advance(1);
         let mut out = Vec::new();
-        loop {
-            self.ensure_in_buffer(1).await?;
-            let chunk_len = self.in_buffer[0] as usize;
-            if chunk_len == 0 {
-                self.in_buffer.advance(1);
-                break;
-            }
-            self.ensure_in_buffer(1 + chunk_len).await?;
-            self.in_buffer.advance(1);
-            let chunk = self.in_buffer.split_to(chunk_len);
-            out.extend_from_slice(&chunk);
+        if self.read_clr_into(&mut out).await? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
         }
-        Ok(Some(out))
     }
 
     /// 复用调用方缓冲读取 CLR 字节流（NULL/空标记返回 `false`，有效数据写入 `out` 返回 `true`）。

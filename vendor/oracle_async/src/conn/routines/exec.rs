@@ -218,6 +218,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
 
         // Read response stream
         let mut columns: Vec<ColumnMeta> = Vec::new();
+        let mut cols_arc: Option<Arc<Vec<ColumnMeta>>> = None;
+        let mut cell_buf: Vec<u8> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         let mut has_more_rows = true;
         let mut bit_vector: Vec<bool> = Vec::new();
@@ -236,6 +238,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                 16 => {
                     // 列描述（共享解析件；row_common 内为 ParameterInfo.load 移植）
                     columns = super::row_common::read_describe(conn).await?;
+                    cols_arc = None;
                     debug!("Describe returned {} columns: {:?}", columns.len(), columns.iter().map(|c| &c.name).collect::<Vec<_>>());
                     bit_vector = vec![true; columns.len()];
                 }
@@ -265,14 +268,14 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                             if p.direction == super::bind::Direction::Input {
                                 continue;
                             }
-                            let raw = conn.read_clr().await?;
-                            let value = match raw {
-                                Some(b) => super::row_common::decode_cell(
+                            let value = if conn.read_clr_into(&mut cell_buf).await? {
+                                super::row_common::decode_cell(
                                     &p.data_type.unwrap_or(crate::proto::TnsType::NChar),
-                                    &b,
+                                    &cell_buf,
                                     conn.server_charset as u32,
-                                ),
-                                None => crate::queryable::OracleValue::Null,
+                                )
+                            } else {
+                                crate::queryable::OracleValue::Null
                             };
                             output_values[idx] = value;
                             // 每个出参值后跟一个压缩 int2（go-ora
@@ -282,8 +285,10 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         continue;
                     }
                     // Row data row arrival
-                    let cols_arc = Arc::new(columns.clone());
-                    let row = super::row_common::read_row(conn, &cols_arc, &bit_vector).await?;
+                    let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                    let row =
+                        super::row_common::read_row(conn, shared_cols, &bit_vector, &mut cell_buf)
+                            .await?;
                     rows.push(row);
                 }
                 8 => {
@@ -515,6 +520,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             conn.send_writer(w).await?;
 
             // 第二轮响应：行数据（LOB 已是 LONG 形态的内联 CLR）直至 Summary
+            cols_arc = None;
             rows.clear();
             has_more_rows = true;
             loop {
@@ -533,9 +539,14 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         bit_vector = super::row_common::read_bitvector(conn, columns.len()).await?;
                     }
                     7 => {
-                        let cols_arc = Arc::new(columns.clone());
-                        let row =
-                            super::row_common::read_row(conn, &cols_arc, &bit_vector).await?;
+                        let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                        let row = super::row_common::read_row(
+                            conn,
+                            shared_cols,
+                            &bit_vector,
+                            &mut cell_buf,
+                        )
+                        .await?;
                         rows.push(row);
                     }
                     8 => {
@@ -588,7 +599,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         }
 
         Ok(ExecResponse {
-            columns: Arc::new(columns),
+            columns: cols_arc.unwrap_or_else(|| Arc::new(columns)),
             rows,
             rows_affected,
             cursor_id,

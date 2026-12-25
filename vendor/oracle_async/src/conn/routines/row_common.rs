@@ -390,7 +390,11 @@ pub fn decode_cell(tns: &TnsType, b: &[u8], charset_id: u32) -> OracleValue {
 /// maxSize(comp4) + size(comp8) + chunkSize(comp4) + [CLOB：flag 字节 + 可选
 /// charsetId(comp2) + charsetForm 字节] + 内容 CLR + 定位符 CLR。
 /// maxSize==0 即 NULL。DBMS_METADATA.GET_DDL 等 CLOB 结果全走此形态。
-async fn read_lob_inline(conn: &mut Conn, clob: bool) -> Result<OracleValue> {
+async fn read_lob_inline(
+    conn: &mut Conn,
+    clob: bool,
+    cell_buf: &mut Vec<u8>,
+) -> Result<OracleValue> {
     let max_size = conn.read_ci(4).await? as usize;
     if max_size == 0 {
         return Ok(OracleValue::Null);
@@ -413,24 +417,35 @@ async fn read_lob_inline(conn: &mut Conn, clob: bool) -> Result<OracleValue> {
             };
         }
     }
-    let content = conn.read_clr().await?;
-    let _locator = conn.read_clr().await?; // 定位符（临时 LOB 由服务端回收）
-    Ok(match content {
-        Some(b) if clob => OracleValue::Text(charset::decode(&b, csid)),
-        Some(b) => OracleValue::Binary(b),
-        None => OracleValue::Null,
-    })
+    let val = if clob {
+        let has_content = conn.read_clr_into(cell_buf).await?;
+        let v = if has_content {
+            OracleValue::Text(charset::decode(cell_buf, csid))
+        } else {
+            OracleValue::Null
+        };
+        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        v
+    } else {
+        let content = conn.read_clr().await?;
+        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        match content {
+            Some(b) => OracleValue::Binary(b),
+            None => OracleValue::Null,
+        }
+    };
+    Ok(val)
 }
 
 /// 读一行（Msg 7 体）：按位图逐列分派（LOB 列走内联形态，其余 CLR）；
-/// 位图缺省视为全存在
+/// 位图缺省视为全存在。调用方传入复用缓冲 `cell_buf` 避免逐行堆分配。
 pub async fn read_row(
     conn: &mut Conn,
     columns: &Arc<Vec<ColumnMeta>>,
     bit_vector: &[bool],
+    cell_buf: &mut Vec<u8>,
 ) -> Result<crate::queryable::Row> {
     let mut row_values = Vec::with_capacity(columns.len());
-    let mut cell_buf = Vec::new();
     for (i, col) in columns.iter().enumerate() {
         let present = bit_vector.get(i).copied().unwrap_or(true);
         if !present {
@@ -438,11 +453,11 @@ pub async fn read_row(
             continue;
         }
         let val = match col.data_type {
-            TnsType::Clob => read_lob_inline(conn, true).await?,
-            TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false).await?,
+            TnsType::Clob => read_lob_inline(conn, true, cell_buf).await?,
+            TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false, cell_buf).await?,
             _ => {
-                if conn.read_clr_into(&mut cell_buf).await? {
-                    decode_cell(&col.data_type, &cell_buf, col.charset_id)
+                if conn.read_clr_into(cell_buf).await? {
+                    decode_cell(&col.data_type, cell_buf, col.charset_id)
                 } else {
                     OracleValue::Null
                 }

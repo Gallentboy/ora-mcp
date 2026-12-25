@@ -219,6 +219,7 @@ fn classify_plsql_prefix(sql: &str) -> PrefixKind {
     let Some(mut obj_kw) = words.next() else {
         return PrefixKind::Undecided;
     };
+    let mut had_or_replace = false;
     if obj_kw.eq_ignore_ascii_case("OR") {
         let Some(_replace) = words.next() else {
             return PrefixKind::Undecided;
@@ -226,6 +227,7 @@ fn classify_plsql_prefix(sql: &str) -> PrefixKind {
         let Some(next) = words.next() else {
             return PrefixKind::Undecided;
         };
+        had_or_replace = true;
         obj_kw = next;
     }
     if obj_kw.eq_ignore_ascii_case("EDITIONABLE")
@@ -234,7 +236,7 @@ fn classify_plsql_prefix(sql: &str) -> PrefixKind {
         let Some(next) = words.next() else {
             return PrefixKind::Undecided;
         };
-        if next.eq_ignore_ascii_case("OR") {
+        if !had_or_replace && next.eq_ignore_ascii_case("OR") {
             let Some(_replace) = words.next() else {
                 return PrefixKind::Undecided;
             };
@@ -405,6 +407,10 @@ mod tests {
         assert_eq!(
             classify_plsql_prefix("CREATE OR REPLACE NONEDITIONABLE PACKAGE pkg IS END;"),
             PrefixKind::PlSql
+        );
+        assert_eq!(
+            classify_plsql_prefix("CREATE OR REPLACE EDITIONABLE OR REPLACE PROCEDURE p IS"),
+            PrefixKind::NonPlSql
         );
     }
 }

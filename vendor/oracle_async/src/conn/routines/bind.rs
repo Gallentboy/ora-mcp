@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::proto::decode_ext;
 use crate::proto::oracle_date::{encode_date, encode_datetime};
 use crate::proto::oracle_number::{
-    encode_decimal_to_number, encode_f64_to_number, encode_i64_to_number,
+    encode_decimal_to_number, encode_f64_to_number,
 };
 use crate::proto::tns_types::TnsType;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -127,8 +127,9 @@ impl BindParam {
                 put(w, encoded.as_ref());
             }
             BindValue::Int(v) => {
-                let bytes = encode_i64_to_number(*v);
-                put(w, &bytes);
+                let mut buf = [0u8; 22];
+                let len = crate::proto::oracle_number::encode_i64_to_number_into(*v, &mut buf);
+                w.put_clr(&buf[..len]);
             }
             BindValue::Float(v) => {
                 let bytes = encode_f64_to_number(*v)?;

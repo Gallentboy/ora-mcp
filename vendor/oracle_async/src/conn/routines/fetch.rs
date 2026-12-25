@@ -54,6 +54,7 @@ impl Routine<FetchResponse> for FetchRoutine {
         let mut bit_vector: Vec<bool> = Vec::new();
         let mut described: Option<Arc<Vec<ColumnMeta>>> = None;
         let mut columns = self.columns.clone();
+        let mut cell_buf = Vec::new();
 
         loop {
             let msg = conn.get_byte().await?;
@@ -83,7 +84,9 @@ impl Routine<FetchResponse> for FetchRoutine {
                     bit_vector = super::row_common::read_bitvector(conn, columns.len()).await?;
                 }
                 7 => {
-                    let row = super::row_common::read_row(conn, &columns, &bit_vector).await?;
+                    let row =
+                        super::row_common::read_row(conn, &columns, &bit_vector, &mut cell_buf)
+                            .await?;
                     rows.push(row);
                 }
                 8 => {

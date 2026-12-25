@@ -237,15 +237,44 @@ fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
     }
 
     // 数值 = mantissa * 100^(exp - (digits_slice.len() - 1))
+    const POW10: [i128; 29] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
+        100_000_000_000_000,
+        1_000_000_000_000_000,
+        10_000_000_000_000_000,
+        100_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        10_000_000_000_000_000_000,
+        100_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000,
+        100_000_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000_000,
+        100_000_000_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000_000_000,
+    ];
     let pow100 = exp - (digits_slice.len() as i32 - 1);
-    let scale = if pow100 >= 0 {
+    let mut scale = if pow100 >= 0 {
         let zeros = pow100.checked_mul(2)?;
         if zeros > 28 {
             return None;
         }
-        for _ in 0..zeros {
-            mantissa = mantissa.checked_mul(10)?;
-        }
+        mantissa = mantissa.checked_mul(POW10[zeros as usize])?;
         0u32
     } else {
         let s = (-pow100).checked_mul(2)?;
@@ -254,11 +283,87 @@ fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
         }
         s as u32
     };
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
 
     if !positive {
         mantissa = mantissa.checked_neg()?;
     }
     Decimal::try_from_i128_with_scale(mantissa, scale).ok()
+}
+
+/// 栈缓冲版 Oracle NUMBER 编码（调用方传入长度至少 22 的缓冲，返回写入字节数）。
+fn encode_mantissa_into(
+    mantissa: &[u8],
+    mut exp: i32,
+    negative: bool,
+    out: &mut [u8; 22],
+) -> Option<usize> {
+    let mut m = mantissa;
+    // 去尾零
+    while m.len() > 1 && m[m.len() - 1] == b'0' {
+        m = &m[..m.len() - 1];
+    }
+    if m.is_empty() || m.iter().all(|&b| b == b'0') {
+        out[0] = 0x80;
+        return Some(1);
+    }
+    let prepend_zero = exp % 2 == 0;
+    let mantissa_len = m.len() + usize::from(prepend_zero);
+    let mut size = 1 + mantissa_len.div_ceil(2);
+    if negative && mantissa_len < 21 {
+        size += 1;
+    }
+    if size > out.len() {
+        return None;
+    }
+
+    let header_exp = {
+        if exp < 0 {
+            exp -= 1;
+        }
+        (exp / 2) + 1
+    };
+    let mut pos = 0usize;
+    out[pos] = if negative {
+        (header_exp + 64) as u8 ^ 0x7f
+    } else {
+        (header_exp + 64) as u8 | 0x80
+    };
+    pos += 1;
+
+    let digit_at = |idx: usize| -> u8 {
+        if prepend_zero {
+            if idx == 0 {
+                0
+            } else {
+                m[idx - 1] - b'0'
+            }
+        } else {
+            m[idx] - b'0'
+        }
+    };
+    let mut i = 0;
+    while i < mantissa_len {
+        let mut b = 10 * digit_at(i);
+        if i + 1 < mantissa_len {
+            b += digit_at(i + 1);
+        }
+        if negative {
+            b = 100 - b;
+        }
+        out[pos] = b + 1;
+        pos += 1;
+        i += 2;
+    }
+
+    if negative && mantissa_len < 21 {
+        out[pos] = 0x66;
+        pos += 1;
+    }
+    Some(pos)
 }
 
 /// Oracle NUMBER 编码核心——go-ora `(*Number).encode` 逐字节复刻。
@@ -269,8 +374,11 @@ fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
 /// base-100 位（负数取 100-b 补数）→ 首字节写指数（正 = exp/2+1|0x80、
 /// 负 = ^(exp/2+1+64)）→ 负数且位数 <21 时尾部补 0x66 终止标记。
 fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
+    let mut buf = [0u8; 22];
+    if let Some(len) = encode_mantissa_into(mantissa.as_bytes(), exp, negative, &mut buf) {
+        return buf[..len].to_vec();
+    }
     let mut m = mantissa.as_bytes();
-    // 去尾零
     while m.len() > 1 && m[m.len() - 1] == b'0' {
         m = &m[..m.len() - 1];
     }
@@ -327,14 +435,30 @@ fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
     data
 }
 
+/// 零分配 `i64` → Oracle NUMBER 栈缓冲编码（返回写入字节数，恒 ≤ 22）。
+pub fn encode_i64_to_number_into(val: i64, out: &mut [u8; 22]) -> usize {
+    if val == 0 {
+        out[0] = 0x80;
+        return 1;
+    }
+    let mut n = val.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    while n > 0 {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let m = &digits[start..];
+    let exp = m.len() as i32 - 1;
+    encode_mantissa_into(m, exp, val < 0, out).unwrap_or(1)
+}
+
 /// i64 → Oracle NUMBER 字节（go-ora NewNumberFromInt64 → encode）
 pub fn encode_i64_to_number(val: i64) -> Vec<u8> {
-    if val == 0 {
-        return vec![0x80];
-    }
-    let s = val.unsigned_abs().to_string();
-    let exp = s.len() as i32 - 1;
-    encode_mantissa(&s, exp, val < 0)
+    let mut buf = [0u8; 22];
+    let len = encode_i64_to_number_into(val, &mut buf);
+    buf[..len].to_vec()
 }
 
 /// u64 → Oracle NUMBER 字节（go-ora NewNumberFromUint64）
@@ -543,15 +667,20 @@ mod encode_tests {
             let fast = decode_number_to_decimal(&bytes).unwrap();
             let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
             assert_eq!(fast, legacy, "mismatch for int {v}");
+            assert_eq!(fast.to_string(), legacy.to_string(), "str mismatch for int {v}");
         }
         let decs = [
             "0",
+            "0.1",
+            "-0.1",
             "0.000123",
             "-0.000123",
             "1.5",
             "-1.5",
+            "123.4",
             "123.45",
             "-98765.4321",
+            "0.000000000000000000000000001",
             "9999999999999999999999999999",
             "-9999999999999999999999999999",
         ];
@@ -561,6 +690,11 @@ mod encode_tests {
             let fast = decode_number_to_decimal(&bytes).unwrap();
             let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
             assert_eq!(fast, legacy, "mismatch for decimal {s}");
+            assert_eq!(
+                fast.to_string(),
+                legacy.to_string(),
+                "str mismatch for decimal {s}"
+            );
         }
         assert!(decode_number_to_decimal(&[129]).is_err());
         assert!(decode_number_to_decimal(&[1]).is_err());
