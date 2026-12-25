@@ -222,8 +222,34 @@ impl Db {
 
     /// 执行只读查询（SELECT/WITH，双保险再查一次首词）。
     pub async fn query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        self.query_with_options(sql, max_rows, &[], None).await
+    }
+
+    /// 执行只读查询，支持可选位置绑定参数（`:1`, `:2`, ...）与超时保护（秒）。
+    pub async fn query_with_options(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        params: &[Value],
+        timeout_secs: Option<u64>,
+    ) -> Result<QueryResult, DbError> {
         require_readonly(sql)?;
-        self.run_query(sql, Vec::new(), max_rows).await
+        let bind_params: Vec<ora_async::BindParam> = params
+            .iter()
+            .map(json_to_bind_param)
+            .collect::<Result<_, _>>()?;
+        let fut = self.run_query(sql, bind_params, max_rows);
+        if let Some(secs) = timeout_secs {
+            let clamped = secs.clamp(1, 300);
+            match tokio::time::timeout(std::time::Duration::from_secs(clamped), fut).await {
+                Ok(res) => res,
+                Err(_) => Err(DbError::Sql(format!(
+                    "query timed out after {clamped}s (connection cancelled)"
+                ))),
+            }
+        } else {
+            fut.await
+        }
     }
 
     /// 执行写操作：DDL / DML / 匿名 PLSQL 块（成功后提交）。
@@ -508,6 +534,290 @@ impl Db {
             })
             .await?;
         Ok(plan)
+    }
+
+    /// 按 `sql_id` 通过 `DBMS_XPLAN.DISPLAY_CURSOR` 获取真实执行计划。
+    pub async fn explain_cursor(&self, sql_id: &str, format: &str) -> Result<String, DbError> {
+        use ora_async::{BindParam, BindValue, OracleValue};
+        let id = sql_id.trim();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(DbError::Sql(format!("invalid sql_id `{sql_id}`")));
+        }
+        let params = vec![
+            BindParam::input(BindValue::Text(id.to_string())),
+            BindParam::input(BindValue::Text(format.to_string())),
+        ];
+        let plan = self
+            .retry_on_wire(|| {
+                Box::pin(async {
+                    let mut conn = self.checkout_raw().await?;
+                    let mut rs = conn
+                        .query_with_params(
+                            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, NULL, :2))",
+                            params.clone(),
+                        )
+                        .await?;
+                    let mut lines = Vec::new();
+                    while let Some(row) = rs.next_row().await? {
+                        if let Some(v) = row.take_values().into_iter().next() {
+                            match v {
+                                OracleValue::Text(s) => lines.push(s),
+                                OracleValue::Null => {}
+                                other => lines.push(other.to_string()),
+                            }
+                        }
+                    }
+                    let _ = rs.close().await;
+                    Ok(lines.join("\n"))
+                })
+            })
+            .await?;
+        Ok(plan)
+    }
+
+    /// 查询索引及有序索引列（支持按 `table_name` / `owner` 过滤）。
+    pub async fn get_indexes(
+        &self,
+        table_name: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<QueryResult, DbError> {
+        use ora_async::{BindParam, BindValue};
+        let tbl = table_name
+            .map(|t| t.trim().to_ascii_uppercase())
+            .filter(|t| !t.is_empty());
+        let own = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
+
+        let (sql, params) = match (own, tbl) {
+            (Some(o), Some(t)) => (
+                "SELECT i.table_name, i.index_name, i.index_type, i.uniqueness, i.status, \
+                        ic.column_position, ic.column_name, ic.descend \
+                 FROM all_indexes i \
+                 JOIN all_ind_columns ic \
+                   ON ic.index_owner = i.owner AND ic.index_name = i.index_name \
+                 WHERE i.owner = :1 AND i.table_name = :2 \
+                 ORDER BY i.table_name, i.index_name, ic.column_position",
+                vec![
+                    BindParam::input(BindValue::Text(o)),
+                    BindParam::input(BindValue::Text(t)),
+                ],
+            ),
+            (Some(o), None) => (
+                "SELECT i.table_name, i.index_name, i.index_type, i.uniqueness, i.status, \
+                        ic.column_position, ic.column_name, ic.descend \
+                 FROM all_indexes i \
+                 JOIN all_ind_columns ic \
+                   ON ic.index_owner = i.owner AND ic.index_name = i.index_name \
+                 WHERE i.owner = :1 \
+                 ORDER BY i.table_name, i.index_name, ic.column_position",
+                vec![BindParam::input(BindValue::Text(o))],
+            ),
+            (None, Some(t)) => (
+                "SELECT i.table_name, i.index_name, i.index_type, i.uniqueness, i.status, \
+                        ic.column_position, ic.column_name, ic.descend \
+                 FROM user_indexes i \
+                 JOIN user_ind_columns ic ON ic.index_name = i.index_name \
+                 WHERE i.table_name = :1 \
+                 ORDER BY i.table_name, i.index_name, ic.column_position",
+                vec![BindParam::input(BindValue::Text(t))],
+            ),
+            (None, None) => (
+                "SELECT i.table_name, i.index_name, i.index_type, i.uniqueness, i.status, \
+                        ic.column_position, ic.column_name, ic.descend \
+                 FROM user_indexes i \
+                 JOIN user_ind_columns ic ON ic.index_name = i.index_name \
+                 ORDER BY i.table_name, i.index_name, ic.column_position",
+                Vec::new(),
+            ),
+        };
+        self.run_query(sql, params, 500).await
+    }
+
+    /// 查询外键引用关系（子表→父表）。
+    pub async fn get_relationships(
+        &self,
+        table_name: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<QueryResult, DbError> {
+        use ora_async::{BindParam, BindValue};
+        let tbl = table_name
+            .map(|t| t.trim().to_ascii_uppercase())
+            .filter(|t| !t.is_empty());
+        let own = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
+
+        let (sql, params) = match (own, tbl) {
+            (Some(o), Some(t)) => (
+                "SELECT fk.owner, fk.table_name, fk.constraint_name, fkc.column_name, \
+                        pk.owner AS ref_owner, pk.table_name AS ref_table, \
+                        pk.constraint_name AS ref_constraint, pkc.column_name AS ref_column \
+                 FROM all_constraints fk \
+                 JOIN all_cons_columns fkc \
+                   ON fkc.owner = fk.owner AND fkc.constraint_name = fk.constraint_name \
+                 JOIN all_constraints pk \
+                   ON pk.owner = fk.r_owner AND pk.constraint_name = fk.r_constraint_name \
+                 JOIN all_cons_columns pkc \
+                   ON pkc.owner = pk.owner AND pkc.constraint_name = pk.constraint_name \
+                  AND pkc.position = fkc.position \
+                 WHERE fk.constraint_type = 'R' \
+                   AND ((fk.owner = :1 AND fk.table_name = :2) OR (pk.owner = :1 AND pk.table_name = :2)) \
+                 ORDER BY fk.table_name, fk.constraint_name, fkc.position",
+                vec![
+                    BindParam::input(BindValue::Text(o)),
+                    BindParam::input(BindValue::Text(t)),
+                ],
+            ),
+            (Some(o), None) => (
+                "SELECT fk.owner, fk.table_name, fk.constraint_name, fkc.column_name, \
+                        pk.owner AS ref_owner, pk.table_name AS ref_table, \
+                        pk.constraint_name AS ref_constraint, pkc.column_name AS ref_column \
+                 FROM all_constraints fk \
+                 JOIN all_cons_columns fkc \
+                   ON fkc.owner = fk.owner AND fkc.constraint_name = fk.constraint_name \
+                 JOIN all_constraints pk \
+                   ON pk.owner = fk.r_owner AND pk.constraint_name = fk.r_constraint_name \
+                 JOIN all_cons_columns pkc \
+                   ON pkc.owner = pk.owner AND pkc.constraint_name = pk.constraint_name \
+                  AND pkc.position = fkc.position \
+                 WHERE fk.constraint_type = 'R' AND fk.owner = :1 \
+                 ORDER BY fk.table_name, fk.constraint_name, fkc.position",
+                vec![BindParam::input(BindValue::Text(o))],
+            ),
+            (None, Some(t)) => (
+                "SELECT fk.table_name, fk.constraint_name, fkc.column_name, \
+                        pk.table_name AS ref_table, pk.constraint_name AS ref_constraint, \
+                        pkc.column_name AS ref_column \
+                 FROM user_constraints fk \
+                 JOIN user_cons_columns fkc ON fkc.constraint_name = fk.constraint_name \
+                 JOIN user_constraints pk ON pk.constraint_name = fk.r_constraint_name \
+                 JOIN user_cons_columns pkc \
+                   ON pkc.constraint_name = pk.constraint_name AND pkc.position = fkc.position \
+                 WHERE fk.constraint_type = 'R' \
+                   AND (fk.table_name = :1 OR pk.table_name = :1) \
+                 ORDER BY fk.table_name, fk.constraint_name, fkc.position",
+                vec![BindParam::input(BindValue::Text(t))],
+            ),
+            (None, None) => (
+                "SELECT fk.table_name, fk.constraint_name, fkc.column_name, \
+                        pk.table_name AS ref_table, pk.constraint_name AS ref_constraint, \
+                        pkc.column_name AS ref_column \
+                 FROM user_constraints fk \
+                 JOIN user_cons_columns fkc ON fkc.constraint_name = fk.constraint_name \
+                 JOIN user_constraints pk ON pk.constraint_name = fk.r_constraint_name \
+                 JOIN user_cons_columns pkc \
+                   ON pkc.constraint_name = pk.constraint_name AND pkc.position = fkc.position \
+                 WHERE fk.constraint_type = 'R' \
+                 ORDER BY fk.table_name, fk.constraint_name, fkc.position",
+                Vec::new(),
+            ),
+        };
+        self.run_query(sql, params, 500).await
+    }
+
+    /// 在 `USER_SOURCE` / `ALL_SOURCE` 中按关键字检索 PL/SQL 源码。
+    pub async fn search_source(
+        &self,
+        keyword: &str,
+        owner: Option<&str>,
+        object_name: Option<&str>,
+        max_rows: usize,
+    ) -> Result<QueryResult, DbError> {
+        use ora_async::{BindParam, BindValue};
+        let pattern = format!("%{}%", keyword.to_ascii_uppercase());
+        let own = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
+        let obj = object_name
+            .map(|n| n.trim().to_ascii_uppercase())
+            .filter(|n| !n.is_empty());
+
+        let (sql, params) = match (own, obj) {
+            (Some(o), Some(n)) => (
+                "SELECT owner, name, type, line, text FROM all_source \
+                 WHERE owner = :1 AND name = :2 AND UPPER(text) LIKE :3 \
+                 ORDER BY owner, name, type, line",
+                vec![
+                    BindParam::input(BindValue::Text(o)),
+                    BindParam::input(BindValue::Text(n)),
+                    BindParam::input(BindValue::Text(pattern)),
+                ],
+            ),
+            (Some(o), None) => (
+                "SELECT owner, name, type, line, text FROM all_source \
+                 WHERE owner = :1 AND UPPER(text) LIKE :2 \
+                 ORDER BY owner, name, type, line",
+                vec![
+                    BindParam::input(BindValue::Text(o)),
+                    BindParam::input(BindValue::Text(pattern)),
+                ],
+            ),
+            (None, Some(n)) => (
+                "SELECT name, type, line, text FROM user_source \
+                 WHERE name = :1 AND UPPER(text) LIKE :2 \
+                 ORDER BY name, type, line",
+                vec![
+                    BindParam::input(BindValue::Text(n)),
+                    BindParam::input(BindValue::Text(pattern)),
+                ],
+            ),
+            (None, None) => (
+                "SELECT name, type, line, text FROM user_source \
+                 WHERE UPPER(text) LIKE :1 \
+                 ORDER BY name, type, line",
+                vec![BindParam::input(BindValue::Text(pattern))],
+            ),
+        };
+        self.run_query(sql, params, max_rows).await
+    }
+
+    /// 数据库健康诊断：汇总无效对象、编译错误，以及（有权限时）锁等待与阻塞会话。
+    pub async fn db_health_check(&self) -> Result<Value, DbError> {
+        let invalid_objects = self
+            .run_query(
+                "SELECT object_name, object_type, last_ddl_time \
+                 FROM user_objects WHERE status = 'INVALID' \
+                 ORDER BY object_type, object_name",
+                Vec::new(),
+                200,
+            )
+            .await?;
+        let compile_errors = self
+            .run_query(
+                "SELECT name, type, line, position, text \
+                 FROM user_errors ORDER BY name, sequence",
+                Vec::new(),
+                100,
+            )
+            .await?;
+        let locked_objects = self
+            .run_query(
+                "SELECT COUNT(*) FROM v$locked_object",
+                Vec::new(),
+                1,
+            )
+            .await
+            .ok()
+            .and_then(|q| q.rows.into_iter().next())
+            .and_then(|r| r.into_iter().next());
+        let blocking_sessions = self
+            .run_query(
+                "SELECT sid, serial#, username, blocking_session, event, seconds_in_wait \
+                 FROM v$session WHERE blocking_session IS NOT NULL \
+                 ORDER BY seconds_in_wait DESC",
+                Vec::new(),
+                50,
+            )
+            .await
+            .ok();
+
+        Ok(json!({
+            "invalid_objects": invalid_objects,
+            "compile_errors": compile_errors,
+            "locked_object_count": locked_objects,
+            "blocking_sessions": blocking_sessions,
+        }))
     }
 
     /// 会话环境上下文。
@@ -1028,6 +1338,31 @@ fn binary_preview(b: &[u8]) -> String {
     }
 }
 
+/// JSON 绑定值 → `ora_async::BindParam`（位置参数 `:1`, `:2`, ...）。
+fn json_to_bind_param(v: &Value) -> Result<ora_async::BindParam, DbError> {
+    use ora_async::{BindParam, BindValue};
+    let bv = match v {
+        Value::Null => BindValue::Null,
+        Value::Bool(b) => BindValue::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                BindValue::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                BindValue::Float(f)
+            } else {
+                BindValue::Text(n.to_string())
+            }
+        }
+        Value::String(s) => BindValue::Text(s.clone()),
+        other => {
+            return Err(DbError::Sql(format!(
+                "unsupported bind parameter type (expected null/bool/number/string): {other}"
+            )));
+        }
+    };
+    Ok(BindParam::input(bv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1482,17 @@ mod tests {
         assert!(is_readonly_stmt("  -- c1\n/* c2 */ (select 1 from dual)"));
         assert!(!is_readonly_stmt("-- header\nDELETE FROM emp"));
         assert!(!is_readonly_stmt("/* comment */ UPDATE emp SET a = 1"));
+    }
+
+    #[test]
+    fn json_to_bind_param_variants() {
+        use ora_async::BindValue;
+        assert!(matches!(json_to_bind_param(&Value::Null).unwrap().value, BindValue::Null));
+        assert!(matches!(json_to_bind_param(&json!(true)).unwrap().value, BindValue::Bool(true)));
+        assert!(matches!(json_to_bind_param(&json!(42)).unwrap().value, BindValue::Int(42)));
+        assert!(matches!(json_to_bind_param(&json!(3.5)).unwrap().value, BindValue::Float(f) if (f - 3.5).abs() < f64::EPSILON));
+        assert!(matches!(json_to_bind_param(&json!("abc")).unwrap().value, BindValue::Text(s) if s == "abc"));
+        assert!(json_to_bind_param(&json!([1, 2])).is_err());
+        assert!(json_to_bind_param(&json!({"a": 1})).is_err());
     }
 }

@@ -399,17 +399,18 @@ impl OraMcp {
     /// Execute a read-only SQL statement (SELECT or WITH).
     /// Returns columns, rows as JSON values, and a truncated flag.
     /// The result is capped at max_rows rows; narrow the query when truncated.
-    #[tool(description = "Execute a read-only SQL query (SELECT / WITH) and return rows. DDL, DML and PLSQL must use `execute_sql`.")]
+    #[tool(description = "Execute a read-only SQL query (SELECT / WITH) and return rows. Supports optional positional bind `params` (:1, :2, ...) and `timeout_secs`. DDL, DML and PLSQL must use `execute_sql`.")]
     async fn query(
         &self,
         Parameters(args): Parameters<QueryArgs>,
     ) -> Result<CallToolResult, McpError> {
         let max_rows = args.effective_max_rows();
+        let params = args.params.as_deref().unwrap_or(&[]);
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!("query ({}): {}", session.name(), OneLine(&args.sql, 120));
         let result = session
             .db()
-            .query(&args.sql, max_rows)
+            .query_with_options(&args.sql, max_rows, params, args.timeout_secs)
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
@@ -681,28 +682,109 @@ impl OraMcp {
     // ------------------------------------------------------------------
 
     /// Generate the execution plan of a SQL statement using
-    /// EXPLAIN PLAN FOR + DBMS_XPLAN.DISPLAY. Format: BASIC / TYPICAL / ALL
-    /// (default ALL, which includes predicates and cardinality estimates).
-    #[tool(description = "Show the Oracle execution plan of a SQL statement (EXPLAIN PLAN). Use it to analyze query performance.")]
+    /// EXPLAIN PLAN FOR + DBMS_XPLAN.DISPLAY, or inspect an actual cursor plan
+    /// via DBMS_XPLAN.DISPLAY_CURSOR when `sql_id` is provided.
+    #[tool(description = "Show the Oracle execution plan of a SQL statement (`sql` via EXPLAIN PLAN) or actual runtime plan (`sql_id` via DISPLAY_CURSOR).")]
     async fn explain_plan(
         &self,
         Parameters(args): Parameters<ExplainPlanArgs>,
     ) -> Result<CallToolResult, McpError> {
         let format = args.effective_format();
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
-        tracing::info!(
-            "explain_plan ({}): {}",
-            session.name(),
-            OneLine(&args.sql, 120)
-        );
-        let plan = session
-            .db()
-            .explain_plan(&args.sql, &format)
-            .await
-            .map_err(DbError::into_mcp)?;
+        let plan = if let Some(sql_id) = args.sql_id.as_deref() {
+            tracing::info!("explain_plan cursor ({}): sql_id={sql_id}", session.name());
+            session
+                .db()
+                .explain_cursor(sql_id, &format)
+                .await
+                .map_err(DbError::into_mcp)?
+        } else {
+            let Some(sql) = args.sql.as_deref() else {
+                return Err(McpError::invalid_params(
+                    "provide either `sql` (EXPLAIN PLAN) or `sql_id` (DISPLAY_CURSOR)",
+                    None,
+                ));
+            };
+            tracing::info!("explain_plan ({}): {}", session.name(), OneLine(sql, 120));
+            session
+                .db()
+                .explain_plan(sql, &format)
+                .await
+                .map_err(DbError::into_mcp)?
+        };
         Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
             plan,
         )]))
+    }
+
+    /// List indexes and their ordered columns (optionally filtered by table_name/owner).
+    #[tool(description = "List indexes and ordered index columns for a table or schema.")]
+    async fn get_indexes(
+        &self,
+        Parameters(args): Parameters<TableScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .get_indexes(args.table_name.as_deref(), args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// List foreign-key relationships referencing or referenced by a table or schema.
+    #[tool(description = "List foreign-key relationships (child -> parent) for a table or schema.")]
+    async fn get_relationships(
+        &self,
+        Parameters(args): Parameters<TableScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .get_relationships(args.table_name.as_deref(), args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// Search PL/SQL source code (`USER_SOURCE` / `ALL_SOURCE`) by case-insensitive substring.
+    #[tool(description = "Search PL/SQL source code (USER_SOURCE/ALL_SOURCE) for a keyword.")]
+    async fn search_source(
+        &self,
+        Parameters(args): Parameters<SearchSourceArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.keyword.trim().is_empty() {
+            return Err(McpError::invalid_params("keyword must not be empty", None));
+        }
+        let max_rows = args.max_rows.unwrap_or(100).clamp(1, HARD_MAX_ROWS);
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .search_source(
+                args.keyword.trim(),
+                args.owner.as_deref(),
+                args.object_name.as_deref(),
+                max_rows,
+            )
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// Run a database health diagnostic: invalid objects, compiler errors,
+    /// and (when privileged) locked object count and blocking sessions.
+    #[tool(description = "Run a health check: INVALID objects, USER_ERRORS, and (if privileged) locked objects & blocking sessions.")]
+    async fn db_health_check(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let report = session
+            .db()
+            .db_health_check()
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(report))
     }
 }
 
@@ -757,6 +839,10 @@ pub struct QueryArgs {
     pub sql: String,
     /// Maximum number of rows to return (default 200, capped at 2000).
     pub max_rows: Option<usize>,
+    /// Optional positional bind parameters (`:1`, `:2`, ...). Supports null, bool, number, string.
+    pub params: Option<Vec<serde_json::Value>>,
+    /// Optional query timeout in seconds (clamped to 1..=300).
+    pub timeout_secs: Option<u64>,
 }
 
 impl QueryArgs {
@@ -801,6 +887,26 @@ pub struct DescribeTableArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TableScopeArgs {
+    /// Optional table name filter.
+    pub table_name: Option<String>,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchSourceArgs {
+    /// Case-insensitive substring to search for in PL/SQL source lines.
+    pub keyword: String,
+    /// Optional owner schema; defaults to the current user (`USER_SOURCE`).
+    pub owner: Option<String>,
+    /// Optional object name filter (exact match, uppercased).
+    pub object_name: Option<String>,
+    /// Maximum matching lines to return (default 100, capped at 2000).
+    pub max_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetDdlArgs {
     /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW.
     pub object_type: String,
@@ -812,9 +918,11 @@ pub struct GetDdlArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExplainPlanArgs {
-    /// The SQL statement to explain.
-    pub sql: String,
-    /// DBMS_XPLAN display format: BASIC, TYPICAL or ALL. Default ALL.
+    /// The SQL statement to explain (used with EXPLAIN PLAN when `sql_id` is omitted).
+    pub sql: Option<String>,
+    /// Optional Oracle SQL_ID to inspect actual runtime plan via `DBMS_XPLAN.DISPLAY_CURSOR`.
+    pub sql_id: Option<String>,
+    /// DBMS_XPLAN display format: BASIC, TYPICAL, ALL or SERIAL. Default ALL.
     pub format: Option<String>,
 }
 

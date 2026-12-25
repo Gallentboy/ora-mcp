@@ -2,28 +2,37 @@
 
 纯 Rust 编写的 Oracle 数据库 MCP 服务器（Model Context Protocol），为大模型（Claude Desktop、Cursor、Cline、ZCode 等）提供轻量、快速、开箱即用的 Oracle 数据库操作能力。
 
-- **零依赖与单二进制**：纯 Rust 原生实现 TNS/TTC 协议，**无需安装 Java 运行时，无需安装 Oracle Instant Client（无 C 动态库依赖）**，编译产物仅一个独立二进制文件。
+- **零依赖与单二进制**：纯 Rust（Edition 2024）原生实现 TNS/TTC 协议，默认使用 `mimalloc` 全局分配器，**无需安装 Java 运行时，无需安装 Oracle Instant Client（无 C 动态库依赖）**，编译产物仅一个独立二进制文件。
 - **协议层**：基于官方 [rmcp](https://crates.io/crates/rmcp) 3.8 规范（stdio 传输）。
 - **连接池与高可用**：基于 [deadpool](https://crates.io/crates/deadpool) 0.13 managed 连接池，自带**断线自动换新重试**（最多 3 次）、**60 秒心跳保活**、以及 `connect` 工具的**幂等测活复用**。
+- **只读安全模式**：支持启动参数 `--read-only` 或环境变量 `ORA_MCP_READ_ONLY=1/true/yes/on`，阻断所有写操作。
 - **ORA 中文智能翻译**：内置 19c 全量 20362 条错误译文 + 87 条精简兜底；当服务器未安装消息文件报 `Message NNN not found` 时，自动重组为中文三段式（消息/原因/建议）并将服务器真实参数按占位符注入还原。
 
 ---
 
-## 工具清单（11 个）
+## 工具清单（19 个）
 
 | 工具 | 说明 |
 |---|---|
 | `connections_list` | 列出已保存的命名连接（密码永不返回），支持名称子串过滤 |
-| `add_connection` | **运行时新增连接并落盘**：传入连接串（如 `hr/hr@host:1521/service`）自动解析并注册，立即测活；重复一律拒绝（同名或相同的 user/host/port/service 均阻断） |
+| `add_connection` | **运行时新增连接并落盘**：支持 `host[:port]/service` 与 `host[:port]/sid:<SID>`，自动测活并拒绝重复（同名或相同目标） |
+| `update_connection` | 更新已保存连接的 `user` / `password` / `dsn` 并原子落盘 |
+| `remove_connection` | 删除已保存连接（若为当前活跃会话则先断开） |
+| `test_connection` | 不切换当前会话，独立测活并返回耗时 `elapsed_ms` 与版本 banner |
 | `connect` | 按名称连接数据库，返回版本 banner 上下文；自带**幂等测活复用**，已连接且健康时直接复用不重建池 |
 | `disconnect` | 断开当前会话（关闭连接池） |
-| `connection_stats` | **查询连接与池状态**：同时汇报客户端池指标（容量上限、已建连接、空闲、在用、排队数）与 Oracle 服务端会话指标（用户会话数、全库活跃会话数、全库总会话数） |
-| `query` | 只读查询（SELECT/WITH），带行数上限保护、NUMBER 精度无损转换、大文本/二进制截断保护 |
-| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（自动提交事务）；程序单元编译自动精准定位该对象的 `USER_ERRORS` |
-| `execute_sql_file` | **执行 SQL 脚本文件**（等价于控制台 `@file.sql`）：自动识别分号与 PL/SQL 独立行 `/` 终结符、支持 UTF-8 与 GBK 编码自动回退、逐条提交并报告详细执行/失败统计 |
-| `list_objects` | 列出当前用户对象（TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE），支持 LIKE 模式过滤 |
-| `get_ddl` | 通过 `DBMS_METADATA.GET_DDL` 提取对象的完整 CREATE DDL |
-| `explain_plan` | 执行 `EXPLAIN PLAN FOR` 并通过 `DBMS_XPLAN.DISPLAY` 输出格式化执行计划（BASIC/TYPICAL/ALL） |
+| `connection_stats` | **查询连接与池状态**：同时汇报客户端池指标与 Oracle 服务端会话指标 |
+| `query` | 只读查询（SELECT/WITH，自动跳过前导注释），支持位置绑定参数 `params`（`:1`, `:2`, ...）与 `timeout_secs` 超时保护 |
+| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（自动提交事务）；程序单元编译自动精准定位该对象的 `USER_ERRORS`（只读模式下拒绝） |
+| `execute_sql_file` | **执行 SQL 脚本文件**（等价于 `@file.sql`）：支持 `dry_run` 预演、自动识别 `;` 与 PL/SQL 独立行 `/`、UTF-8/GB18030 自动回退 |
+| `list_objects` | 列出 schema 对象（TABLE/VIEW/PROCEDURE/FUNCTION/SEQUENCE/PACKAGE/PACKAGE BODY/TRIGGER/INDEX/TYPE/SYNONYM/MATERIALIZED VIEW），支持 LIKE 与跨 schema `owner` 过滤 |
+| `describe_table` | 结构化描述表/视图（列定义、类型/精度、可空、默认值、列注释、PK/UK/FK/CHK 约束与 `num_rows` 估算行数） |
+| `get_indexes` | 查询索引及有序索引列（支持按 `table_name` / `owner` 过滤） |
+| `get_relationships` | 查询外键引用拓扑（子表 → 父表，支持按 `table_name` / `owner` 过滤） |
+| `search_source` | 在 `USER_SOURCE` / `ALL_SOURCE` 中大小写不敏感检索 PL/SQL 源码 |
+| `get_ddl` | 通过 `DBMS_METADATA.GET_DDL` 提取对象的完整 CREATE DDL（自动规范化 `PACKAGE_BODY` / `MATERIALIZED_VIEW`） |
+| `explain_plan` | 支持 `sql`（`EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY`）和 `sql_id`（`DBMS_XPLAN.DISPLAY_CURSOR` 真实计划） |
+| `db_health_check` | 一键健康诊断：汇总 `INVALID` 对象、`USER_ERRORS`，有权限时附带 `v$locked_object` 数量与阻塞会话 |
 
 ---
 
@@ -33,6 +42,7 @@
 - 采用魔数 `ORAMCP2` + 16 字节随机盐 + SHA-256 密钥流 XOR 混淆（`chmod 600` 仅当前 OS 用户可读），避免密码直接明文可见。
 - **多进程并发安全**：写入由 `.connections.lock` 文件锁（flock）保护，锁内重读磁盘最新数据，保证多个并发客户端会话不覆盖更新。
 - 密码也可不在文件中存储：由环境变量 `ORA_MCP_PASSWORD_<连接名大写>`（或兼容的 `SQLCL_MCP_PASSWORD_<连接名大写>`）提供。
+- DSN 格式：默认 `host[:port]/service`，老旧 11g 实例可使用 `host[:port]/sid:<SID>`。
 
 ---
 
@@ -45,6 +55,7 @@
   "mcpServers": {
     "ora-mcp": {
       "command": "/path/to/ora-mcp",
+      "args": ["--read-only"],
       "env": {
         "RUST_LOG": "info"
       }
@@ -53,6 +64,7 @@
 }
 ```
 
+> **提示**：需要允许写操作时去掉 `"args": ["--read-only"]`（也可通过环境变量 `ORA_MCP_READ_ONLY=1` 控制）。
 > **使用技巧**：无需手动编辑配置文件！在对话中直接告诉 AI：“帮我连上 `scott/tiger@dbhost.example.com:1521/ORCLPDB1`”，AI 会调用 `add_connection` 自动完成注册、测活与持久化。
 
 ---
