@@ -35,32 +35,28 @@ impl ConnectionDef {
         if let Some(p) = &self.password {
             return Some(p.clone());
         }
-        if let Ok(v) = std::env::var(password_env_var(name)) {
-            if !v.is_empty() {
-                return Some(v);
-            }
+        if let Ok(v) = std::env::var(password_env_var(name))
+            && !v.is_empty()
+        {
+            return Some(v);
         }
-        let legacy_key = format!(
-            "SQLCL_MCP_PASSWORD_{}",
-            name.to_ascii_uppercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect::<String>()
-        );
+        let legacy_key = format!("SQLCL_MCP_PASSWORD_{}", env_suffix(name));
         std::env::var(legacy_key).ok().filter(|v| !v.is_empty())
     }
 }
 
+/// 连接名 -> 密码环境变量后缀（如 `hr-dev` -> `HR_DEV`）。
+#[inline]
+pub(crate) fn env_suffix(name: &str) -> String {
+    name.to_ascii_uppercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
 /// 密码环境变量名（如 ORA_MCP_PASSWORD_HR_DEV）。
-#[inline(always)]
 pub fn password_env_var(name: &str) -> String {
-    format!(
-        "ORA_MCP_PASSWORD_{}",
-        name.to_ascii_uppercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>()
-    )
+    format!("ORA_MCP_PASSWORD_{}", env_suffix(name))
 }
 
 /// connections_list 返回给 LLM 的条目——绝不包含密码。
@@ -157,11 +153,12 @@ impl ConnectionBook {
 
     /// 名称过滤（大小写不敏感子串匹配）。
     pub fn list(&self, filter: Option<&str>) -> Vec<ConnectionSummary> {
+        let filter_lower = filter.filter(|f| !f.is_empty()).map(str::to_lowercase);
         self.connections
             .iter()
-            .filter(|(name, _)| match filter {
-                Some(f) if !f.is_empty() => name.to_lowercase().contains(&f.to_lowercase()),
-                _ => true,
+            .filter(|(name, _)| match &filter_lower {
+                Some(f) => name.to_lowercase().contains(f.as_str()),
+                None => true,
             })
             .map(|(name, def)| ConnectionSummary {
                 name: name.clone(),
@@ -305,5 +302,37 @@ impl BookLock {
             return None; // 拿不到锁：退化为无锁（rename 原子性仍保证读到完整文件）
         }
         Some(BookLock(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_filters_case_insensitively() {
+        let mut book = ConnectionBook::default();
+        book.insert_new(
+            "Prod-Oracle",
+            ConnectionDef {
+                user: "u1".into(),
+                password: None,
+                dsn: "h1/s1".into(),
+            },
+        );
+        book.insert_new(
+            "dev_db",
+            ConnectionDef {
+                user: "u2".into(),
+                password: None,
+                dsn: "h2/s2".into(),
+            },
+        );
+        assert_eq!(book.list(None).len(), 2);
+        assert_eq!(book.list(Some("")).len(), 2);
+        let prod = book.list(Some("ORACLE"));
+        assert_eq!(prod.len(), 1);
+        assert_eq!(prod[0].name, "Prod-Oracle");
+        assert!(book.list(Some("missing")).is_empty());
     }
 }

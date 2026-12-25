@@ -23,6 +23,8 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
 
     // 是否当前正在收集一个 PL/SQL 块（必须由独立行的 / 结束）
     let mut collecting_plsql = false;
+    // 是否已确定当前语句不是 PL/SQL（避免对长语句每字符 O(L^2) 重扫缓冲）
+    let mut non_plsql_decided = false;
 
     for line in script.lines() {
         let trimmed_line = line.trim();
@@ -37,39 +39,45 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
                 current.clear();
             }
             collecting_plsql = false;
+            non_plsql_decided = false;
             continue;
         }
 
-        let chars: Vec<char> = line.chars().collect();
-        let len = chars.len();
+        // 所有分隔符（; / ' " - *）均为 ASCII 字节 (< 0x80)，按字节扫描可避免逐行 Vec<char> 分配
+        let bytes = line.as_bytes();
+        let len = bytes.len();
         let mut i = 0;
+        let mut span_start = 0;
+
+        let flush_span = |cur: &mut String, start: usize, end: usize| {
+            if end > start {
+                cur.push_str(&line[start..end]);
+            }
+        };
 
         while i < len {
-            let c = chars[i];
-            let next = if i + 1 < len { Some(chars[i + 1]) } else { None };
+            let b = bytes[i];
+            let next = bytes.get(i + 1).copied();
 
             if in_line_comment {
                 i += 1;
+                span_start = i;
                 continue;
             }
 
             if in_block_comment {
-                current.push(c);
-                if c == '*' && next == Some('/') {
+                if b == b'*' && next == Some(b'/') {
                     in_block_comment = false;
-                    current.push('/');
                     i += 2;
-                    continue;
+                } else {
+                    i += 1;
                 }
-                i += 1;
                 continue;
             }
 
             if in_single_quote {
-                current.push(c);
-                if c == '\'' {
-                    if next == Some('\'') {
-                        current.push('\'');
+                if b == b'\'' {
+                    if next == Some(b'\'') {
                         i += 2;
                         continue;
                     } else {
@@ -81,8 +89,7 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
             }
 
             if in_double_quote {
-                current.push(c);
-                if c == '"' {
+                if b == b'"' {
                     in_double_quote = false;
                 }
                 i += 1;
@@ -90,41 +97,43 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
             }
 
             // 检查进入注释或引号
-            if c == '-' && next == Some('-') {
+            if b == b'-' && next == Some(b'-') {
+                flush_span(&mut current, span_start, i);
                 in_line_comment = true;
                 i += 2;
+                span_start = i;
                 continue;
             }
-            if c == '/' && next == Some('*') {
+            if b == b'/' && next == Some(b'*') {
                 in_block_comment = true;
-                current.push(c);
-                current.push('*');
                 i += 2;
                 continue;
             }
-            if c == '\'' {
+            if b == b'\'' {
                 in_single_quote = true;
-                current.push(c);
                 i += 1;
                 continue;
             }
-            if c == '"' {
+            if b == b'"' {
                 in_double_quote = true;
-                current.push(c);
                 i += 1;
                 continue;
-            }
-
-            // 如果当前还没确定是 PL/SQL，检查当前积累的字符是否触发了 PL/SQL 关键字
-            if !collecting_plsql && is_plsql_prefix(&current) {
-                collecting_plsql = true;
             }
 
             // 遇到分号
-            if c == ';' {
+            if b == b';' {
+                flush_span(&mut current, span_start, i);
+                // 仅在必要时判定一次是否为 PL/SQL 前缀
+                if !collecting_plsql && !non_plsql_decided {
+                    if is_plsql_prefix(&current) {
+                        collecting_plsql = true;
+                    } else if has_decided_non_plsql(&current) {
+                        non_plsql_decided = true;
+                    }
+                }
                 if collecting_plsql {
                     // PL/SQL 块内部的分号不切断
-                    current.push(c);
+                    current.push(';');
                 } else {
                     // 普通 SQL 分隔符
                     let stmt = current.trim();
@@ -134,22 +143,28 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
                         });
                         current.clear();
                     }
+                    non_plsql_decided = false;
                 }
                 i += 1;
+                span_start = i;
                 continue;
             }
 
-            current.push(c);
             i += 1;
         }
 
+        flush_span(&mut current, span_start, len);
         // 行结束，单行注释重置
         in_line_comment = false;
         current.push('\n');
 
-        // 再次检查行尾状态是否触发了 PL/SQL
-        if !collecting_plsql && is_plsql_prefix(&current) {
-            collecting_plsql = true;
+        // 行尾检查一次是否触发 PL/SQL 或已确定为普通 SQL
+        if !collecting_plsql && !non_plsql_decided {
+            if is_plsql_prefix(&current) {
+                collecting_plsql = true;
+            } else if has_decided_non_plsql(&current) {
+                non_plsql_decided = true;
+            }
         }
     }
 
@@ -180,10 +195,89 @@ fn clean_sql_stmt(sql: &str) -> String {
     s.to_string()
 }
 
-/// 检查缓冲区里的 SQL 前缀是否是 PL/SQL 声明
+/// 检查缓冲区里的 SQL 前缀是否是 PL/SQL 声明（零堆分配）
 fn is_plsql_prefix(sql: &str) -> bool {
-    let mut words = sql
-        .lines()
+    let mut words = sql_prefix_words(sql);
+    let Some(first) = words.next() else {
+        return false;
+    };
+
+    if first.eq_ignore_ascii_case("DECLARE") || first.eq_ignore_ascii_case("BEGIN") {
+        return true;
+    }
+
+    if first.eq_ignore_ascii_case("CREATE") {
+        let mut second = words.next();
+        if second.is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
+            let _ = words.next(); // "REPLACE"
+            second = words.next();
+        } else if second.is_some_and(|w| {
+            w.eq_ignore_ascii_case("EDITIONABLE") || w.eq_ignore_ascii_case("NONEDITIONABLE")
+        }) {
+            let next_word = words.next();
+            if next_word.is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
+                let _ = words.next(); // "REPLACE"
+                second = words.next();
+            } else {
+                second = next_word;
+            }
+        }
+
+        if let Some(sec) = second {
+            return sec.eq_ignore_ascii_case("PROCEDURE")
+                || sec.eq_ignore_ascii_case("FUNCTION")
+                || sec.eq_ignore_ascii_case("PACKAGE")
+                || sec.eq_ignore_ascii_case("TRIGGER")
+                || sec.eq_ignore_ascii_case("TYPE");
+        }
+    }
+
+    false
+}
+
+/// 当缓冲区前缀已经足够判定**不可能**是 PL/SQL 块时返回 true，
+/// 之后无需再为当前语句重复扫描前缀。
+fn has_decided_non_plsql(sql: &str) -> bool {
+    let mut words = sql_prefix_words(sql);
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("DECLARE") || first.eq_ignore_ascii_case("BEGIN") {
+        return false;
+    }
+    if !first.eq_ignore_ascii_case("CREATE") {
+        return true;
+    }
+    let Some(second) = words.next() else {
+        return false;
+    };
+    if second.eq_ignore_ascii_case("OR") {
+        let Some(_replace) = words.next() else {
+            return false;
+        };
+        words.next().is_some()
+    } else if second.eq_ignore_ascii_case("EDITIONABLE")
+        || second.eq_ignore_ascii_case("NONEDITIONABLE")
+    {
+        let Some(next_word) = words.next() else {
+            return false;
+        };
+        if next_word.eq_ignore_ascii_case("OR") {
+            let Some(_replace) = words.next() else {
+                return false;
+            };
+            words.next().is_some()
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn sql_prefix_words(sql: &str) -> impl Iterator<Item = &str> {
+    sql.lines()
         .map(|l| {
             let line = l.trim();
             if let Some(idx) = line.find("--") {
@@ -192,41 +286,7 @@ fn is_plsql_prefix(sql: &str) -> bool {
                 line
             }
         })
-        .flat_map(|l| l.split_whitespace());
-
-    let first = match words.next() {
-        Some(w) => w.to_ascii_uppercase(),
-        None => return false,
-    };
-
-    if first == "DECLARE" || first == "BEGIN" {
-        return true;
-    }
-
-    if first == "CREATE" {
-        let mut second = words.next().map(|w| w.to_ascii_uppercase());
-        if second.as_deref() == Some("OR") {
-            let _ = words.next(); // "REPLACE"
-            second = words.next().map(|w| w.to_ascii_uppercase());
-        } else if second.as_deref() == Some("EDITIONABLE") || second.as_deref() == Some("NONEDITIONABLE") {
-            let next_word = words.next().map(|w| w.to_ascii_uppercase());
-            if next_word.as_deref() == Some("OR") {
-                let _ = words.next(); // "REPLACE"
-                second = words.next().map(|w| w.to_ascii_uppercase());
-            } else {
-                second = next_word;
-            }
-        }
-
-        if let Some(sec) = second {
-            return matches!(
-                sec.as_str(),
-                "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE"
-            );
-        }
-    }
-
-    false
+        .flat_map(|l| l.split_whitespace())
 }
 
 #[cfg(test)]

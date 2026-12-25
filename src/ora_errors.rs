@@ -20,14 +20,14 @@ pub(crate) struct OracleErrorText {
 /// 查错误码的中文解释：全量表 → 精简表 → None。
 #[inline]
 pub(crate) fn oracle_error_text(code: i32) -> Option<OracleErrorText> {
-    if let Ok(small) = u16::try_from(code) {
-        if let Some(m) = oracle_messages::lookup(small) {
-            return Some(OracleErrorText {
-                message: m.message,
-                cause: m.cause,
-                action: m.action,
-            });
-        }
+    if let Ok(small) = u16::try_from(code)
+        && let Some(m) = oracle_messages::lookup(small)
+    {
+        return Some(OracleErrorText {
+            message: m.message,
+            cause: m.cause,
+            action: m.action,
+        });
     }
     oracle_ora_hint(code).map(|hint| OracleErrorText {
         message: hint,
@@ -129,28 +129,25 @@ pub(crate) fn server_text(code: i32, raw: &str) -> String {
 pub(crate) fn sniff(msg: &str) -> String {
     if let Some(pos) = msg.find("ORA-") {
         let code_str = &msg[pos + 4..];
-        let digits: String = code_str
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(code) = digits.parse::<i32>() {
-            if let Some(text) = oracle_error_text(code) {
-                if msg.contains("No message file") {
-                    return format_error_text(code, &text, &[]);
-                }
-                let mut out = msg.to_string();
-                out.push_str("\n中文：");
-                out.push_str(text.message);
-                if !text.cause.is_empty() {
-                    out.push_str("\n原因：");
-                    out.push_str(text.cause);
-                }
-                if !text.action.is_empty() {
-                    out.push_str("\n处理建议：");
-                    out.push_str(text.action);
-                }
-                return out;
+        let digit_len = code_str.bytes().take_while(u8::is_ascii_digit).count();
+        if let Ok(code) = code_str[..digit_len].parse::<i32>()
+            && let Some(text) = oracle_error_text(code)
+        {
+            if msg.contains("No message file") {
+                return format_error_text(code, &text, &[]);
             }
+            let mut out = msg.to_string();
+            out.push_str("\n中文：");
+            out.push_str(text.message);
+            if !text.cause.is_empty() {
+                out.push_str("\n原因：");
+                out.push_str(text.cause);
+            }
+            if !text.action.is_empty() {
+                out.push_str("\n处理建议：");
+                out.push_str(text.action);
+            }
+            return out;
         }
     }
     msg.to_string()
@@ -177,7 +174,6 @@ fn extract_error_arguments(raw: &str) -> Vec<String> {
 /// go-ora 的 translate() 只兜 16 个码、其余仅回 `ORA-xxxxx`；本表更宽，
 /// 缺消息文件的服务器（OCI 形态最常见）也能给出可读中文。
 /// 未收录的码在 oracle_err 里回落为纯码，不会误导。
-#[inline(always)]
 fn oracle_ora_hint(code: i32) -> Option<&'static str> {
     Some(match code {
         // 约束 / 数据完整性
@@ -335,5 +331,16 @@ mod tests {
     fn unknown_code_falls_back_gracefully() {
         let out = server_text(99999, "whatever");
         assert!(out.contains("ORA-99999"));
+    }
+
+    #[test]
+    fn sniff_edge_cases() {
+        assert_eq!(sniff("no error here"), "no error here");
+        assert_eq!(sniff("ORA-notdigits"), "ORA-notdigits");
+        let s = sniff("TNS listener: ORA-00942");
+        assert!(s.contains("ORA-00942"));
+        assert!(s.contains("中文："));
+        let s2 = sniff("ORA-00904: No message file");
+        assert!(s2.starts_with("ORA-00904："));
     }
 }

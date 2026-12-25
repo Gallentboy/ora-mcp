@@ -12,6 +12,9 @@ mod server;
 mod sql_splitter;
 mod state;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use rmcp::{ServiceExt, transport::io::stdio};
 
 #[tokio::main]

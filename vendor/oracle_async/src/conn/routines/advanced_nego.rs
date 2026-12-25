@@ -255,7 +255,7 @@ async fn read_integrity_service(
 
     let dh_gen_len = rd_ub2(conn).await? as usize;
     let dh_prim_len = rd_ub2(conn).await? as usize;
-    let gen = rd_bytes(conn).await?;
+    let generator = rd_bytes(conn).await?;
     let prime = rd_bytes(conn).await?;
     let server_pub = rd_bytes(conn).await?;
     let iv = rd_bytes(conn).await?;
@@ -270,7 +270,7 @@ async fn read_integrity_service(
     // DH：pub = g^priv mod p；shared = serverPub^priv mod p
     let mut priv_key = vec![0u8; byte_len];
     rand::thread_rng().fill_bytes(&mut priv_key);
-    let g = BigUint::from_bytes_be(&gen);
+    let g = BigUint::from_bytes_be(&generator);
     let p = BigUint::from_bytes_be(&prime);
     let x = BigUint::from_bytes_be(&priv_key);
     let s_pub = BigUint::from_bytes_be(&server_pub);

@@ -28,20 +28,38 @@ pub enum StmtType {
     Others,
 }
 
-/// go-ora refineSqlText：剥离块注释/**/、行注释--、引号内内容后取有效前缀
-fn refine_sql_text(text: &str) -> String {
+/// go-ora refineSqlText 的零分配前缀版：与原 refineSqlText 状态机逐字节等价，
+/// 但只收集前 `out.len()` 个非空白有效字节（跳过前导空白与注释），避免为大 SQL
+/// 分配整个 Vec<u8>。保留 `\` 绕过语义以与现有实现完全一致。
+fn refine_sql_prefix(text: &str, out: &mut [u8]) -> usize {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
     let mut in_single = false;
     let mut in_double = false;
     let mut block_comment = false;
     let mut line_comment = false;
+    let mut started = false;
+    let mut len = 0;
     let mut i = 0;
+
+    let mut push = |ch: u8| -> bool {
+        if !started {
+            if ch.is_ascii_whitespace() {
+                return false;
+            }
+            started = true;
+        }
+        if len < out.len() {
+            out[len] = ch;
+            len += 1;
+        }
+        len >= out.len()
+    };
+
     while i < bytes.len() {
         let ch = bytes[i];
         match ch {
             b'\\' => {
-                i += 1; // bypass next character
+                i += 1; // bypass next character（保持与原 refineSqlText 完全一致）
             }
             b'/' if !in_double && !in_single && !line_comment => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
@@ -67,35 +85,39 @@ fn refine_sql_text(text: &str) -> String {
             }
             b'\n' => {
                 line_comment = false;
-                out.push(ch); // go-ora 保留换行
+                if push(ch) {
+                    return len;
+                }
             }
             _ => {
-                if !block_comment && !line_comment && !in_single && !in_double {
-                    out.push(ch);
+                if !block_comment && !line_comment && !in_single && !in_double && push(ch) {
+                    return len;
                 }
             }
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    len
 }
 
-/// go-ora NewStmt 同式判定：剥前导 '(' 后按大写前缀分派
+/// go-ora NewStmt 同式判定：剥前导 '(' 后按大写前缀分派（零堆分配）
 pub fn detect_stmt_type(sql: &str) -> StmtType {
-    let mut refined = refine_sql_text(sql);
-    if refined.starts_with('(') {
-        refined.remove(0);
+    let mut buf = [0u8; 8];
+    let n = refine_sql_prefix(sql, &mut buf);
+    let mut s = &buf[..n];
+    if let Some(rest) = s.strip_prefix(b"(") {
+        s = rest;
     }
-    let u = refined.to_uppercase();
-    if u.starts_with("SELECT") || u.starts_with("WITH") {
+    let starts = |kw: &[u8]| s.len() >= kw.len() && s[..kw.len()].eq_ignore_ascii_case(kw);
+    if starts(b"SELECT") || starts(b"WITH") {
         StmtType::Select
-    } else if u.starts_with("INSERT")
-        || u.starts_with("MERGE")
-        || u.starts_with("UPDATE")
-        || u.starts_with("DELETE")
+    } else if starts(b"INSERT")
+        || starts(b"MERGE")
+        || starts(b"UPDATE")
+        || starts(b"DELETE")
     {
         StmtType::Dml
-    } else if u.starts_with("DECLARE") || u.starts_with("BEGIN") {
+    } else if starts(b"DECLARE") || starts(b"BEGIN") {
         StmtType::PlSql
     } else {
         StmtType::Others
@@ -291,14 +313,22 @@ pub async fn read_row_header(conn: &mut Conn, column_count: usize) -> Result<Opt
 
 /// Msg 21：列存在位图（true = 本行该列有数据）
 pub async fn read_bitvector(conn: &mut Conn, column_count: usize) -> Result<Vec<bool>> {
+    use bytes::Buf as _;
     conn.ensure_in_buffer(2).await?;
     let mut reader = TtcReader::new(&mut conn.in_buffer);
     let _cols_sent = reader.get_int(2, true, true)?;
     let bv_len = column_count.div_ceil(8);
-    let bv_bytes = reader.get_bytes(bv_len)?;
-    Ok((0..column_count)
-        .map(|i| bv_bytes[i / 8] & (1 << (i % 8)) != 0)
-        .collect())
+    if reader.remaining() < bv_len {
+        return Err(Error::Decode(format!(
+            "unexpected EOF: need {bv_len} bytes, have {}",
+            reader.remaining()
+        )));
+    }
+    let out = (0..column_count)
+        .map(|i| reader.buf[i / 8] & (1 << (i % 8)) != 0)
+        .collect();
+    reader.buf.advance(bv_len);
+    Ok(out)
 }
 
 /// 单元格 CLR 字节 → 强类型值（文本按列字符集解码：852=GBK 等）。
@@ -428,4 +458,111 @@ pub async fn read_row(
     }
     trace!("row decoded: {} cell(s)", row_values.len());
     Ok(crate::queryable::Row::new(columns.clone(), row_values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_refine_sql_text(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut block_comment = false;
+        let mut line_comment = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i];
+            match ch {
+                b'\\' => i += 1,
+                b'/' if !in_double && !in_single && !line_comment => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        block_comment = true;
+                        i += 1;
+                    }
+                }
+                b'*' if !in_double && !in_single && !line_comment => {
+                    if block_comment && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        block_comment = false;
+                        i += 1;
+                    }
+                }
+                b'\'' if !block_comment && !line_comment && !in_double => in_single = !in_single,
+                b'"' if !block_comment && !line_comment && !in_single => in_double = !in_double,
+                b'-' if !block_comment
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'-'
+                    && !in_single
+                    && !in_double =>
+                {
+                    line_comment = true;
+                    i += 1;
+                }
+                b'\n' => {
+                    line_comment = false;
+                    out.push(ch);
+                }
+                _ => {
+                    if !block_comment && !line_comment && !in_single && !in_double {
+                        out.push(ch);
+                    }
+                }
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).trim().to_string()
+    }
+
+    fn legacy_detect_stmt_type(sql: &str) -> StmtType {
+        let mut refined = legacy_refine_sql_text(sql);
+        if refined.starts_with('(') {
+            refined.remove(0);
+        }
+        let u = refined.to_uppercase();
+        if u.starts_with("SELECT") || u.starts_with("WITH") {
+            StmtType::Select
+        } else if u.starts_with("INSERT")
+            || u.starts_with("MERGE")
+            || u.starts_with("UPDATE")
+            || u.starts_with("DELETE")
+        {
+            StmtType::Dml
+        } else if u.starts_with("DECLARE") || u.starts_with("BEGIN") {
+            StmtType::PlSql
+        } else {
+            StmtType::Others
+        }
+    }
+
+    #[test]
+    fn detect_stmt_type_matches_legacy() {
+        let big_insert = format!("INSERT INTO t VALUES ('{}')", "x".repeat(4096));
+        let cases = [
+            "",
+            "   \t\n  ",
+            "SELECT 1 FROM dual",
+            "  (select * from emp)",
+            "/* hint */ WITH cte AS (SELECT 1 FROM dual) SELECT * FROM cte",
+            "-- line comment\n\n  -- second\nSeLeCt 1 FROM dual",
+            "INSERT INTO t VALUES (1)",
+            "update t set a = 1",
+            "DELETE FROM t",
+            "MERGE INTO t USING s ON (1=1) WHEN MATCHED THEN DELETE",
+            "DECLARE x NUMBER; BEGIN NULL; END;",
+            "  BEGIN NULL; END;",
+            "CREATE TABLE t (id NUMBER)",
+            "ALTER TABLE t ADD c NUMBER",
+            "SELECT 'C:\\' FROM dual",
+            "/* comment with SELECT */ UPDATE t SET x = 1",
+            big_insert.as_str(),
+        ];
+        for sql in cases {
+            assert_eq!(
+                detect_stmt_type(sql),
+                legacy_detect_stmt_type(sql),
+                "mismatch for sql: {sql:?}"
+            );
+        }
+    }
 }

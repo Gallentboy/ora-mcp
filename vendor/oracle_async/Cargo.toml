@@ -1,8 +1,8 @@
 [package]
 name = "ora_async"
 version = "1.0.0"
-edition = "2021"
-rust-version = "1.75"
+edition = "2024"
+rust-version = "1.85"
 description = "Pure Rust native async Oracle client driver based on Tokio (TNS/TTC protocol)"
 license = "MIT OR Apache-2.0"
 

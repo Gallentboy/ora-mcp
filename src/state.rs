@@ -72,16 +72,16 @@ impl AppState {
         let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
 
         // 锁内重读磁盘最新视图：避免基于启动时的旧快照覆盖掉其他进程新增的连接
-        if let Some(path) = book.path.clone() {
-            if path.is_file() {
-                match ConnectionBook::read_from(&path) {
-                    Ok(mut fresh) => {
-                        fresh.path = Some(path);
-                        *book = fresh;
-                    }
-                    Err(e) => {
-                        tracing::warn!("reload connections before add failed: {e}; 基于内存视图继续")
-                    }
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before add failed: {e}; 基于内存视图继续")
                 }
             }
         }
@@ -135,12 +135,12 @@ impl AppState {
     /// 直接复用已有连接池，无需销毁重建和重新走 TCP 认证握手。
     pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {
         let guard = self.session.read().await;
-        if let Some(session) = guard.as_ref() {
-            if session.name == name && session.db.ping().await.is_ok() {
-                if let Ok(info) = session.db.session_info().await {
-                    return Some((session.banner.clone(), info));
-                }
-            }
+        if let Some(session) = guard.as_ref()
+            && session.name == name
+            && session.db.ping().await.is_ok()
+            && let Ok(info) = session.db.session_info().await
+        {
+            return Some((session.banner.clone(), info));
         }
         None
     }
@@ -168,7 +168,6 @@ impl AppState {
     }
 
     /// 关闭并取走当前会话，返回其名称（用于结果汇报）。
-    #[inline(always)]
     pub async fn take_session(&self) -> Option<Session> {
         self.session.write().await.take()
     }

@@ -2,12 +2,35 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 use crate::error::{Error, Result};
 
+#[inline]
 pub fn is_zero(b: &[u8]) -> bool {
     b.len() == 1 && b[0] == 128
 }
 
+#[inline]
 pub fn is_positive(b: &[u8]) -> bool {
     !b.is_empty() && (b[0] & 128) != 0
+}
+
+#[inline]
+fn push_two_digits(out: &mut String, v: i8) {
+    let n = v as u8;
+    out.push((b'0' + n / 10) as char);
+    out.push((b'0' + n % 10) as char);
+}
+
+#[inline]
+fn push_i8_digits(out: &mut String, v: i8) {
+    use std::fmt::Write as _;
+    if (0..100).contains(&v) {
+        let n = v as u8;
+        if n >= 10 {
+            out.push((b'0' + n / 10) as char);
+        }
+        out.push((b'0' + n % 10) as char);
+    } else {
+        let _ = write!(out, "{v}");
+    }
 }
 
 /// Convert Oracle internal NUMBER bytes into a standard ASCII numeric string.
@@ -26,24 +49,51 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     }
 
     let positive = is_positive(b);
-    let mut data = Vec::with_capacity(b.len());
-
-    if positive {
-        data.push((b[0] & 0x7F).wrapping_sub(65) as i8);
-        for &byte in &b[1..] {
-            data.push(byte.wrapping_sub(1) as i8);
-        }
-    } else {
-        let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
-            b.len()
+    let mut stack_data = [0i8; 22];
+    let mut heap_data: Vec<i8>;
+    let data: &[i8] = if b.len() <= stack_data.len() {
+        let mut len = 0;
+        if positive {
+            stack_data[len] = (b[0] & 0x7F).wrapping_sub(65) as i8;
+            len += 1;
+            for &byte in &b[1..] {
+                stack_data[len] = byte.wrapping_sub(1) as i8;
+                len += 1;
+            }
         } else {
-            b.len().saturating_sub(1)
-        };
-        data.push((((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8);
-        for &byte in &b[1..actual_len] {
-            data.push((101u8.wrapping_sub(byte)) as i8);
+            let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
+                b.len()
+            } else {
+                b.len().saturating_sub(1)
+            };
+            stack_data[len] = (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8;
+            len += 1;
+            for &byte in &b[1..actual_len] {
+                stack_data[len] = (101u8.wrapping_sub(byte)) as i8;
+                len += 1;
+            }
         }
-    }
+        &stack_data[..len]
+    } else {
+        heap_data = Vec::with_capacity(b.len());
+        if positive {
+            heap_data.push((b[0] & 0x7F).wrapping_sub(65) as i8);
+            for &byte in &b[1..] {
+                heap_data.push(byte.wrapping_sub(1) as i8);
+            }
+        } else {
+            let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
+                b.len()
+            } else {
+                b.len().saturating_sub(1)
+            };
+            heap_data.push((((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8);
+            for &byte in &b[1..actual_len] {
+                heap_data.push((101u8.wrapping_sub(byte)) as i8);
+            }
+        }
+        &heap_data
+    };
 
     let mut exponent = data[0] as i32;
     let real_data_len = data.len() - 1;
@@ -55,10 +105,14 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     }
 
     if k >= 0 {
-        result.push_str(&format!("{}", data[1]));
+        push_i8_digits(&mut result, data[1]);
         let mut b1 = 2;
         while b1 <= real_data_len {
-            result.push_str(&format!("{:02}", data[b1]));
+            if (0..100).contains(&data[b1]) {
+                push_two_digits(&mut result, data[b1]);
+            } else {
+                push_i8_digits(&mut result, data[b1]);
+            }
             b1 += 1;
             exponent -= 1;
         }
@@ -69,13 +123,17 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     } else {
         let n = real_data_len as i32 + k;
         if n > 0 {
-            result.push_str(&format!("{}", data[1]));
+            push_i8_digits(&mut result, data[1]);
             if n == 1 {
                 result.push('.');
             }
             let mut b1 = 2;
             while b1 < real_data_len {
-                result.push_str(&format!("{:02}", data[b1]));
+                if (0..100).contains(&data[b1]) {
+                    push_two_digits(&mut result, data[b1]);
+                } else {
+                    push_i8_digits(&mut result, data[b1]);
+                }
                 if n == b1 as i32 {
                     result.push('.');
                 }
@@ -83,9 +141,11 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
             }
             if b1 <= real_data_len {
                 if data[b1] % 10 == 0 {
-                    result.push_str(&format!("{}", data[b1] / 10));
+                    push_i8_digits(&mut result, data[b1] / 10);
+                } else if (0..100).contains(&data[b1]) {
+                    push_two_digits(&mut result, data[b1]);
                 } else {
-                    result.push_str(&format!("{:02}", data[b1]));
+                    push_i8_digits(&mut result, data[b1]);
                 }
             }
         } else {
@@ -95,15 +155,21 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
                 result.push_str("00");
                 padding += 1;
             }
-            for val in data.iter().take(real_data_len).skip(1) {
-                result.push_str(&format!("{:02}", val));
+            for &val in data.iter().take(real_data_len).skip(1) {
+                if (0..100).contains(&val) {
+                    push_two_digits(&mut result, val);
+                } else {
+                    push_i8_digits(&mut result, val);
+                }
             }
             if real_data_len >= 1 {
                 let last = data[real_data_len];
                 if last % 10 == 0 {
-                    result.push_str(&format!("{}", last / 10));
+                    push_i8_digits(&mut result, last / 10);
+                } else if (0..100).contains(&last) {
+                    push_two_digits(&mut result, last);
                 } else {
-                    result.push_str(&format!("{:02}", last));
+                    push_i8_digits(&mut result, last);
                 }
             }
         }
@@ -368,5 +434,26 @@ mod encode_tests {
         assert_eq!(encode_i64_to_number(1), vec![193, 2]);
         assert_eq!(encode_i64_to_number(-1), vec![62, 100, 102]);
         assert_eq!(encode_i64_to_number(0), vec![128]);
+    }
+
+    #[test]
+    fn decode_number_stack_and_heap_equivalence() {
+        let mut long_pos_exp22 = vec![193 + 22]; // exponent 22, 22 base-100 digits -> trailing "00"
+        long_pos_exp22.extend(std::iter::repeat_n(12u8, 22)); // 23 bytes total -> hits heap fallback
+        let expected_exp22 = format!("{}00", "11".repeat(22));
+        assert_eq!(decode_number(&long_pos_exp22).unwrap(), expected_exp22);
+
+        let mut long_pos_exp21 = vec![193 + 21]; // exponent 21, 22 base-100 digits -> no trailing "00"
+        long_pos_exp21.extend(std::iter::repeat_n(12u8, 22));
+        assert_eq!(decode_number(&long_pos_exp21).unwrap(), "11".repeat(22));
+
+        // 21-byte negative without 102 sentinel (edge case in original code)
+        let mut neg21 = vec![62];
+        neg21.extend(std::iter::repeat_n(100u8, 20)); // last byte 100 != 102
+        let out = decode_number(&neg21).unwrap();
+        assert!(out.starts_with('-'));
+        assert_eq!(decode_number(&[255, 101]).unwrap(), "Infinity");
+        assert_eq!(decode_number(&[0]).unwrap(), "-Infinity");
+        assert_eq!(decode_number(&[128]).unwrap(), "0");
     }
 }

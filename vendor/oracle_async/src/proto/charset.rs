@@ -36,9 +36,11 @@ pub fn decode(bytes: &[u8], charset_id: u32) -> String {
             cow.into_owned()
         }
         // US7ASCII 与未知单字节集：ASCII 透通 + 非法字节替换
-        _ => bytes.iter().map(|&b| {
-            if b.is_ascii() { b as char } else { '\u{FFFD}' }
-        }).collect(),
+        _ if bytes.is_ascii() => String::from_utf8_lossy(bytes).into_owned(),
+        _ => bytes
+            .iter()
+            .map(|&b| if b.is_ascii() { b as char } else { '\u{FFFD}' })
+            .collect(),
     }
 }
 

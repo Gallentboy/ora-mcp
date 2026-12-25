@@ -271,16 +271,19 @@ impl Db {
         types: &[&str],
         filter: &str,
     ) -> Result<QueryResult, DbError> {
-        let list = types
-            .iter()
-            .map(|t| format!("'{t}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT object_name, object_type, status FROM user_objects \
-             WHERE object_type IN ({list}) AND object_name LIKE :1 \
-             ORDER BY object_type, object_name"
+        let mut sql = String::with_capacity(128 + types.len() * 14);
+        sql.push_str(
+            "SELECT object_name, object_type, status FROM user_objects WHERE object_type IN (",
         );
+        for (i, t) in types.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('\'');
+            sql.push_str(t);
+            sql.push('\'');
+        }
+        sql.push_str(") AND object_name LIKE :1 ORDER BY object_type, object_name");
         self.run_query(
             &sql,
             vec![
@@ -438,7 +441,7 @@ impl Db {
                     })
                     .collect();
 
-                let mut rows = Vec::new();
+                let mut rows = Vec::with_capacity(max_rows.min(64));
                 let mut truncated = false;
                 loop {
                     match rs.next_row().await {
@@ -491,15 +494,15 @@ impl Db {
     /// 查询数据库服务器全局会话统计（自动查询 v$session，若账号无权限自动降级为 None）
     pub async fn server_stats(&self, username: &str) -> ServerStats {
         let user_upper = username.trim().to_ascii_uppercase();
-        let sql = format!(
-            "SELECT \
+        let sql = "SELECT \
                 COUNT(*), \
-                SUM(CASE WHEN username = '{user}' THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN username = :1 THEN 1 ELSE 0 END), \
                 SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) \
-             FROM v$session",
-            user = user_upper
-        );
-        match self.run_query(&sql, Vec::new(), 1).await {
+             FROM v$session";
+        let params = vec![ora_async::BindParam::input(ora_async::BindValue::Text(
+            user_upper,
+        ))];
+        match self.run_query(sql, params, 1).await {
             Ok(qr) => {
                 let parse_col = |idx: usize| -> Option<u64> {
                     qr.rows.first()?.get(idx)?.as_str()?.parse::<u64>().ok()
@@ -600,12 +603,12 @@ fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<String>), DbError> {
             "invalid host `{host}` in dsn `{dsn}` (expected hostname or IP)"
         )));
     }
-    if let Some(svc) = &service {
-        if !is_host_like(svc) {
-            return Err(DbError::Connect(format!(
-                "invalid service name `{svc}` in dsn `{dsn}`"
-            )));
-        }
+    if let Some(svc) = &service
+        && !is_host_like(svc)
+    {
+        return Err(DbError::Connect(format!(
+            "invalid service name `{svc}` in dsn `{dsn}`"
+        )));
     }
     Ok((host, port, service))
 }
@@ -642,18 +645,18 @@ fn require_readonly(sql: &str) -> Result<(), DbError> {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn is_readonly_stmt(sql: &str) -> bool {
-    matches!(first_word(sql).as_str(), "SELECT" | "WITH")
+    let w = first_word(sql);
+    w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
 }
 
 #[inline]
-fn first_word(sql: &str) -> String {
+fn first_word(sql: &str) -> &str {
     sql.trim_start()
         .split(|c: char| c.is_whitespace() || c == '(')
         .find(|s| !s.is_empty())
-        .unwrap_or_default()
-        .to_ascii_uppercase()
+        .unwrap_or("")
 }
 
 /// 提取正在 CREATE/ALTER 的存储程序单元名称（全大写、无 schema 前缀）。
@@ -671,18 +674,20 @@ fn extract_program_unit_name(sql: &str) -> Option<String> {
         })
         .flat_map(|l| l.split_whitespace());
 
-    let first = words.next()?.to_ascii_uppercase();
-    if first != "CREATE" && first != "ALTER" {
+    let first = words.next()?;
+    if !first.eq_ignore_ascii_case("CREATE") && !first.eq_ignore_ascii_case("ALTER") {
         return None;
     }
 
     let mut target_name = None;
     while let Some(w) = words.next() {
-        let upper = w.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "VIEW" | "TYPE"
-        ) {
+        if w.eq_ignore_ascii_case("PROCEDURE")
+            || w.eq_ignore_ascii_case("FUNCTION")
+            || w.eq_ignore_ascii_case("PACKAGE")
+            || w.eq_ignore_ascii_case("TRIGGER")
+            || w.eq_ignore_ascii_case("VIEW")
+            || w.eq_ignore_ascii_case("TYPE")
+        {
             let mut next = words.next()?;
             if next.eq_ignore_ascii_case("BODY") {
                 next = words.next()?;
@@ -725,16 +730,17 @@ impl Db {
                 .unwrap_or_default()
                 .to_string()
         };
+        use std::fmt::Write as _;
         let mut out = String::new();
         for row in &r.rows {
-            out.push_str(&format!(
-                "{} line {}:{} {}
-",
+            let _ = writeln!(
+                out,
+                "{} line {}:{} {}",
                 cell(row, 0),
                 cell(row, 1),
                 cell(row, 2),
                 cell(row, 3)
-            ));
+            );
         }
         Ok(out)
     }
@@ -796,12 +802,19 @@ fn db_error_from(e: ora_async::Error) -> DbError {
 
 /// 按首关键词分类写操作结果。
 fn classify_exec(sql: &str, affected: u64) -> ExecOutcome {
-    match first_word(sql).as_str() {
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" => ExecOutcome::RowsAffected { count: affected },
-        "BEGIN" | "DECLARE" => ExecOutcome::Plsql {
+    let w = first_word(sql);
+    if w.eq_ignore_ascii_case("INSERT")
+        || w.eq_ignore_ascii_case("UPDATE")
+        || w.eq_ignore_ascii_case("DELETE")
+        || w.eq_ignore_ascii_case("MERGE")
+    {
+        ExecOutcome::RowsAffected { count: affected }
+    } else if w.eq_ignore_ascii_case("BEGIN") || w.eq_ignore_ascii_case("DECLARE") {
+        ExecOutcome::Plsql {
             dbms_output: Vec::new(),
-        },
-        _ => ExecOutcome::DdlOk,
+        }
+    } else {
+        ExecOutcome::DdlOk
     }
 }
 
@@ -826,12 +839,12 @@ fn value_to_json(v: ora_async::OracleValue) -> Value {
 }
 
 #[inline]
-fn truncate_text(s: String) -> String {
-    if s.chars().count() <= CELL_TEXT_MAX {
-        return s;
+fn truncate_text(mut s: String) -> String {
+    if let Some((byte_idx, _)) = s.char_indices().nth(CELL_TEXT_MAX) {
+        s.truncate(byte_idx);
+        s.push_str("...[truncated]");
     }
-    let head: String = s.chars().take(CELL_TEXT_MAX).collect();
-    format!("{head}...[truncated]")
+    s
 }
 
 #[inline]
@@ -839,11 +852,15 @@ fn binary_preview(b: &[u8]) -> String {
     if b.len() <= CELL_BINARY_MAX {
         hex::encode(b)
     } else {
-        format!(
-            "{}...[{} bytes total]",
-            hex::encode(&b[..CELL_BINARY_MAX]),
-            b.len()
-        )
+        use std::fmt::Write as _;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(CELL_BINARY_MAX * 2 + 32);
+        for &byte in &b[..CELL_BINARY_MAX] {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        let _ = write!(out, "...[{} bytes total]", b.len());
+        out
     }
 }
 
@@ -876,5 +893,62 @@ mod tests {
             message: "invalid username/password".into(),
         });
         assert!(matches!(db_error_from(e), DbError::Sql(_)));
+    }
+
+    #[test]
+    fn truncate_text_matches_legacy() {
+        let legacy = |s: String| {
+            if s.chars().count() <= CELL_TEXT_MAX {
+                return s;
+            }
+            let head: String = s.chars().take(CELL_TEXT_MAX).collect();
+            format!("{head}...[truncated]")
+        };
+        let cases = [
+            String::new(),
+            "a".repeat(CELL_TEXT_MAX - 1),
+            "a".repeat(CELL_TEXT_MAX),
+            "a".repeat(CELL_TEXT_MAX + 1),
+            "中".repeat(CELL_TEXT_MAX),
+            "中".repeat(CELL_TEXT_MAX + 5),
+            "🚀".repeat(CELL_TEXT_MAX + 2),
+        ];
+        for c in cases {
+            assert_eq!(truncate_text(c.clone()), legacy(c));
+        }
+    }
+
+    #[test]
+    fn binary_preview_matches_legacy() {
+        let legacy = |b: &[u8]| {
+            if b.len() <= CELL_BINARY_MAX {
+                hex::encode(b)
+            } else {
+                format!(
+                    "{}...[{} bytes total]",
+                    hex::encode(&b[..CELL_BINARY_MAX]),
+                    b.len()
+                )
+            }
+        };
+        let empty = Vec::new();
+        let exact: Vec<u8> = (0..CELL_BINARY_MAX).map(|i| (i % 256) as u8).collect();
+        let over: Vec<u8> = (0..CELL_BINARY_MAX + 17).map(|i| (i % 256) as u8).collect();
+        for b in [empty.as_slice(), exact.as_slice(), over.as_slice()] {
+            assert_eq!(binary_preview(b), legacy(b));
+        }
+    }
+
+    #[test]
+    fn extract_program_unit_name_cases() {
+        assert_eq!(
+            extract_program_unit_name("create or replace procedure hr.my_proc(a int) is begin null; end;"),
+            Some("MY_PROC".to_string())
+        );
+        assert_eq!(
+            extract_program_unit_name("-- comment\nALTER PACKAGE BODY \"PkgName\" COMPILE"),
+            Some("PKGNAME".to_string())
+        );
+        assert_eq!(extract_program_unit_name("SELECT 1 FROM dual"), None);
     }
 }

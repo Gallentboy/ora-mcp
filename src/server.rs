@@ -235,19 +235,19 @@ impl OraMcp {
         // 尝试获取当前活跃会话
         let session = self.state.session().await.ok();
 
-        if let Some(session) = &session {
-            if requested_name.is_none() || requested_name == Some(session.name()) {
-                let pool_stats = session.db().pool_stats();
-                let user_name = session.db().session_info().await.map(|i| i.username).unwrap_or_default();
-                let server_stats = session.db().server_stats(&user_name).await;
+        if let Some(session) = &session
+            && (requested_name.is_none() || requested_name == Some(session.name()))
+        {
+            let pool_stats = session.db().pool_stats();
+            let user_name = session.db().session_info().await.map(|i| i.username).unwrap_or_default();
+            let server_stats = session.db().server_stats(&user_name).await;
 
-                return Ok(text_result(json!({
-                    "connection_name": session.name(),
-                    "is_active_session": true,
-                    "pool": pool_stats,
-                    "server_sessions": server_stats,
-                })));
-            }
+            return Ok(text_result(json!({
+                "connection_name": session.name(),
+                "is_active_session": true,
+                "pool": pool_stats,
+                "server_sessions": server_stats,
+            })));
         }
 
         // 如果没有活跃会话，或者请求了非活跃的已存连接
@@ -347,10 +347,11 @@ impl OraMcp {
         })?;
 
         // 优先尝试 UTF-8 解码；若包含非法字符，自动回退到 GB18030（Oracle 中文脚本经典编码）
-        let script_text = match String::from_utf8(bytes.clone()) {
+        let script_text = match String::from_utf8(bytes) {
             Ok(s) => s,
-            Err(_) => {
-                let (cow, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
+            Err(e) => {
+                let raw = e.into_bytes();
+                let (cow, _, had_errors) = encoding_rs::GB18030.decode(&raw);
                 if had_errors {
                     tracing::warn!("file {} had decode errors under both UTF-8 and GB18030", args.file_path);
                 }
@@ -437,17 +438,18 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ListObjectsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let types: Vec<&str> = match &args.object_type {
+        let types: Vec<&'static str> = match &args.object_type {
             Some(t) => {
-                let t = t.to_ascii_uppercase();
-                if !OBJECT_TYPES.contains(&t.as_str()) {
+                let Some(&matched) = OBJECT_TYPES
+                    .iter()
+                    .find(|&&k| k.eq_ignore_ascii_case(t))
+                else {
                     return Err(McpError::invalid_params(
                         format!("object_type must be one of {OBJECT_TYPES:?}"),
                         None,
                     ));
-                }
-                // 泛型生命周期：借道 String 的 'static 泄漏（白名单值，仅 5 个）
-                vec![Box::leak(t.into_boxed_str())]
+                };
+                vec![matched]
             }
             None => OBJECT_TYPES.to_vec(),
         };
@@ -696,14 +698,7 @@ impl<'a> std::fmt::Display for OneLine<'a> {
     }
 }
 
-/// 连接名 -> 密码环境变量后缀（与 config.rs 的规则保持一致）。
-#[inline]
-fn env_suffix(name: &str) -> String {
-    name.to_ascii_uppercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
+use crate::config::env_suffix;
 
 #[cfg(test)]
 mod tests {
