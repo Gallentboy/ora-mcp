@@ -940,6 +940,99 @@ impl Db {
         }))
     }
 
+    /// 分页读取超长 CLOB/BLOB 字段（基于 `DBMS_LOB.GETLENGTH` + `DBMS_LOB.SUBSTR`）。
+    /// `offset` 从 1 开始；CLOB 单次最多 4000 字符、BLOB 单次最多 512 字节（避免被 JSON 预览层再次截断）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_lob_chunk(
+        &self,
+        owner: Option<&str>,
+        table_name: &str,
+        column_name: &str,
+        where_clause: &str,
+        params: &[Value],
+        offset: usize,
+        length: usize,
+        is_blob: bool,
+    ) -> Result<Value, DbError> {
+        let tbl = table_name.trim();
+        let col = column_name.trim();
+        if !is_valid_ident(tbl) {
+            return Err(DbError::Sql(format!("invalid table_name `{table_name}`")));
+        }
+        if !is_valid_ident(col) {
+            return Err(DbError::Sql(format!("invalid column_name `{column_name}`")));
+        }
+        let target_table = if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_valid_ident(o) {
+                return Err(DbError::Sql(format!("invalid owner `{o}`")));
+            }
+            format!("{o}.{tbl}")
+        } else {
+            tbl.to_string()
+        };
+        let cond = where_clause.trim();
+        if cond.is_empty() || cond.contains(';') {
+            return Err(DbError::Sql(
+                "where_clause must be non-empty and must not contain `;`".into(),
+            ));
+        }
+
+        let eff_offset = offset.max(1);
+        let max_len = if is_blob {
+            CELL_BINARY_MAX
+        } else {
+            CELL_TEXT_MAX
+        };
+        let eff_len = length.clamp(1, max_len);
+
+        let sql = format!(
+            "SELECT DBMS_LOB.GETLENGTH({col}), DBMS_LOB.SUBSTR({col}, {eff_len}, {eff_offset}) \
+             FROM {target_table} WHERE ({cond}) AND ROWNUM = 1"
+        );
+        let bind_params: Vec<ora_async::BindParam> = params
+            .iter()
+            .map(json_to_bind_param)
+            .collect::<Result<_, _>>()?;
+        let qr = self.run_query(&sql, bind_params, 1).await?;
+
+        let Some(row) = qr.rows.into_iter().next() else {
+            return Ok(json!({
+                "found": false,
+                "kind": if is_blob { "BLOB" } else { "CLOB" },
+                "offset": eff_offset,
+                "length": eff_len,
+            }));
+        };
+
+        let total_length = row
+            .first()
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.parse::<u64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let chunk_val = row.get(1).cloned().unwrap_or(Value::Null);
+        let chunk_len = match &chunk_val {
+            Value::String(s) if is_blob => (s.len() / 2) as u64,
+            Value::String(s) => s.chars().count() as u64,
+            _ => 0,
+        };
+        let consumed = (eff_offset as u64).saturating_sub(1).saturating_add(chunk_len);
+        let has_more = chunk_len > 0 && consumed < total_length;
+
+        Ok(json!({
+            "found": true,
+            "kind": if is_blob { "BLOB" } else { "CLOB" },
+            "total_length": total_length,
+            "offset": eff_offset,
+            "returned_length": chunk_len,
+            "has_more": has_more,
+            "next_offset": has_more.then_some(eff_offset as u64 + chunk_len),
+            "chunk": chunk_val,
+        }))
+    }
+
     /// 会话环境上下文。
     pub async fn session_info(&self) -> Result<SessionInfo, DbError> {
         let row = self
@@ -1219,6 +1312,17 @@ fn is_host_like(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// 校验非引号 Oracle 标识符（字母开头，允许字母/数字/`_`/`$`/`#`）。
+#[inline]
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
 }
 
 /// 驱动错误 → 用户可读文本。
@@ -1690,5 +1794,15 @@ mod tests {
         assert!(matches!(json_to_bind_param(&json!("abc")).unwrap().value, BindValue::Text(s) if s == "abc"));
         assert!(json_to_bind_param(&json!([1, 2])).is_err());
         assert!(json_to_bind_param(&json!({"a": 1})).is_err());
+    }
+
+    #[test]
+    fn is_valid_ident_cases() {
+        assert!(is_valid_ident("EMP"));
+        assert!(is_valid_ident("MY_TABLE$1#"));
+        assert!(!is_valid_ident(""));
+        assert!(!is_valid_ident("1TABLE"));
+        assert!(!is_valid_ident("EMP; DROP TABLE X"));
+        assert!(!is_valid_ident("HR.EMP"));
     }
 }

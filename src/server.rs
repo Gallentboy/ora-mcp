@@ -863,6 +863,43 @@ impl OraMcp {
             .map_err(DbError::into_mcp)?;
         Ok(text_result(report))
     }
+
+    /// Read a chunk of a large CLOB or BLOB column using `DBMS_LOB.GETLENGTH` and `DBMS_LOB.SUBSTR`.
+    /// `offset` is 1-based; CLOB chunks are capped at 4000 chars and BLOB chunks at 512 bytes (returned as hex).
+    #[tool(description = "Read a chunk of a large CLOB/BLOB column (paginated via 1-based `offset` and `length`).")]
+    async fn read_lob_chunk(
+        &self,
+        Parameters(args): Parameters<ReadLobChunkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let is_blob = match args.kind.as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some(k) if k.eq_ignore_ascii_case("CLOB") => false,
+            Some(k) if k.eq_ignore_ascii_case("BLOB") => true,
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("kind must be `CLOB` or `BLOB`, got `{other}`"),
+                    None,
+                ));
+            }
+        };
+        let default_len = if is_blob { 512 } else { 4000 };
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let res = session
+            .db()
+            .read_lob_chunk(
+                args.owner.as_deref(),
+                &args.table_name,
+                &args.column_name,
+                &args.where_clause,
+                args.params.as_deref().unwrap_or(&[]),
+                args.offset.unwrap_or(1),
+                args.length.unwrap_or(default_len),
+                is_blob,
+            )
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(res))
+    }
 }
 
 #[tool_handler(name = "ora-mcp", version = "1.0.0")]
@@ -983,6 +1020,26 @@ pub struct SearchSourceArgs {
     pub object_name: Option<String>,
     /// Maximum matching lines to return (default 100, capped at 2000).
     pub max_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReadLobChunkArgs {
+    /// Table name containing the LOB column (unqualified identifier).
+    pub table_name: String,
+    /// LOB column name to read.
+    pub column_name: String,
+    /// Required SQL WHERE condition selecting the target row (e.g. `id = :1`). Must not contain `;`.
+    pub where_clause: String,
+    /// Optional positional bind parameters (`:1`, `:2`, ...) for `where_clause`.
+    pub params: Option<Vec<serde_json::Value>>,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
+    /// 1-based start offset in chars (CLOB) or bytes (BLOB). Default 1.
+    pub offset: Option<usize>,
+    /// Chunk length: default/max 4000 chars for CLOB, 512 bytes for BLOB.
+    pub length: Option<usize>,
+    /// LOB type: `CLOB` (default) or `BLOB`.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
