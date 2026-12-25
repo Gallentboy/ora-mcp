@@ -190,6 +190,22 @@ impl ConnectionBook {
         true
     }
 
+    /// 删除命名连接；不存在返回 false。
+    #[inline]
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.connections.remove(name).is_some()
+    }
+
+    /// 更新已有命名连接；不存在返回 false 且不改动。
+    #[inline]
+    pub fn update(&mut self, name: &str, def: ConnectionDef) -> bool {
+        if !self.connections.contains_key(name) {
+            return false;
+        }
+        self.connections.insert(name.to_string(), def);
+        true
+    }
+
     /// 原子落盘（tmp + rename，写一半崩溃不损坏现有配置）。
     /// 二进制格式追加 chmod 600（仅当前 OS 用户可读）；TOML 保持明文。
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -334,5 +350,38 @@ mod tests {
         assert_eq!(prod.len(), 1);
         assert_eq!(prod[0].name, "Prod-Oracle");
         assert!(book.list(Some("missing")).is_empty());
+    }
+
+    #[test]
+    fn remove_and_update_connections() {
+        let mut book = ConnectionBook::default();
+        assert!(!book.remove("nope"));
+        assert!(!book.update(
+            "nope",
+            ConnectionDef {
+                user: "u".into(),
+                password: None,
+                dsn: "h/s".into(),
+            }
+        ));
+        assert!(book.insert_new(
+            "app",
+            ConnectionDef {
+                user: "u1".into(),
+                password: Some("p1".into()),
+                dsn: "h1/s1".into(),
+            }
+        ));
+        assert!(book.update(
+            "app",
+            ConnectionDef {
+                user: "u2".into(),
+                password: Some("p2".into()),
+                dsn: "h2/s2".into(),
+            }
+        ));
+        assert_eq!(book.get("app").unwrap().1.user, "u2");
+        assert!(book.remove("app"));
+        assert!(book.get("app").is_none());
     }
 }

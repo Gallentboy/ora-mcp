@@ -116,15 +116,23 @@ impl Db {
         password: &str,
         dsn: &str,
     ) -> Result<(Self, String), DbError> {
-        let (host, port, service) = parse_dsn(dsn)?;
+        let (host, port, target) = parse_dsn(dsn)?;
+        let client_info = ora_async::ClientInfo {
+            program_name: "ora-mcp".to_string(),
+            driver_name: format!("ora-mcp/{}", env!("CARGO_PKG_VERSION")),
+            ..Default::default()
+        };
         let mut builder = ora_async::Opts::builder()
             .host(host)
             .port(port)
             .username(user)
             .password(password)
+            .client_info(client_info)
             .connect_timeout(std::time::Duration::from_secs(15));
-        if let Some(svc) = service {
-            builder = builder.service_name(svc);
+        match target {
+            Some(DsnTarget::Service(svc)) => builder = builder.service_name(svc),
+            Some(DsnTarget::Sid(sid)) => builder = builder.sid(sid),
+            None => {}
         }
         let pool = Pool::builder(ConnManager {
             opts: builder.build(),
@@ -146,11 +154,15 @@ impl Db {
     }
 
     async fn fetch_banner(&self) -> Result<String, DbError> {
-        // v$version 需要权限，失败不阻断连接
+        // 优先复用驱动建连阶段已探测到的 banner，为空时再回退查询 v$version
         let banner = self
             .retry_on_wire(|| {
                 Box::pin(async {
                     let mut conn = self.checkout_raw().await?;
+                    let cached = conn.db_version_banner();
+                    if !cached.is_empty() {
+                        return Ok(Some(cached.to_string()));
+                    }
                     Ok(conn
                         .query_first("SELECT banner FROM v$version WHERE ROWNUM = 1")
                         .await
@@ -265,16 +277,23 @@ impl Db {
         Ok(classify_exec(sql, affected))
     }
 
-    /// 列出 schema 对象（user_objects），filter 为 LIKE 模式（绑定参数防注入）。
+    /// 列出 schema 对象（user_objects / all_objects），filter 为 LIKE 模式（绑定参数防注入）。
     pub async fn list_objects(
         &self,
         types: &[&str],
         filter: &str,
+        owner: Option<&str>,
     ) -> Result<QueryResult, DbError> {
-        let mut sql = String::with_capacity(128 + types.len() * 14);
-        sql.push_str(
-            "SELECT object_name, object_type, status FROM user_objects WHERE object_type IN (",
-        );
+        let mut sql = String::with_capacity(160 + types.len() * 20);
+        if owner.is_some() {
+            sql.push_str(
+                "SELECT object_name, object_type, status FROM all_objects WHERE owner = :1 AND object_type IN (",
+            );
+        } else {
+            sql.push_str(
+                "SELECT object_name, object_type, status FROM user_objects WHERE object_type IN (",
+            );
+        }
         for (i, t) in types.iter().enumerate() {
             if i > 0 {
                 sql.push_str(", ");
@@ -283,15 +302,119 @@ impl Db {
             sql.push_str(t);
             sql.push('\'');
         }
-        sql.push_str(") AND object_name LIKE :1 ORDER BY object_type, object_name");
-        self.run_query(
-            &sql,
+        let params = if let Some(o) = owner {
+            sql.push_str(") AND object_name LIKE :2 ORDER BY object_type, object_name");
             vec![
-                ora_async::BindParam::input(ora_async::BindValue::Text(filter.to_string()))
-            ],
-            500,
-        )
-        .await
+                ora_async::BindParam::input(ora_async::BindValue::Text(o.trim().to_ascii_uppercase())),
+                ora_async::BindParam::input(ora_async::BindValue::Text(filter.to_string())),
+            ]
+        } else {
+            sql.push_str(") AND object_name LIKE :1 ORDER BY object_type, object_name");
+            vec![ora_async::BindParam::input(ora_async::BindValue::Text(
+                filter.to_string(),
+            ))]
+        };
+        self.run_query(&sql, params, 500).await
+    }
+
+    /// 结构化描述表/视图（列定义、注释、约束、估算行数）。
+    pub async fn describe_table(
+        &self,
+        table_name: &str,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, DbError> {
+        use ora_async::{BindParam, BindValue};
+        let tbl = table_name.trim().to_ascii_uppercase();
+        let owner_upper = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
+
+        let (cols_sql, cols_params) = if let Some(ref o) = owner_upper {
+            (
+                "SELECT c.column_id, c.column_name, c.data_type, c.data_length, \
+                        c.data_precision, c.data_scale, c.nullable, c.data_default, \
+                        cm.comments \
+                 FROM all_tab_columns c \
+                 LEFT JOIN all_col_comments cm \
+                   ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name \
+                 WHERE c.owner = :1 AND c.table_name = :2 \
+                 ORDER BY c.column_id",
+                vec![
+                    BindParam::input(BindValue::Text(o.clone())),
+                    BindParam::input(BindValue::Text(tbl.clone())),
+                ],
+            )
+        } else {
+            (
+                "SELECT c.column_id, c.column_name, c.data_type, c.data_length, \
+                        c.data_precision, c.data_scale, c.nullable, c.data_default, \
+                        cm.comments \
+                 FROM user_tab_columns c \
+                 LEFT JOIN user_col_comments cm \
+                   ON cm.table_name = c.table_name AND cm.column_name = c.column_name \
+                 WHERE c.table_name = :1 \
+                 ORDER BY c.column_id",
+                vec![BindParam::input(BindValue::Text(tbl.clone()))],
+            )
+        };
+        let columns = self.run_query(cols_sql, cols_params, 1000).await?;
+
+        let (cons_sql, cons_params) = if let Some(ref o) = owner_upper {
+            (
+                "SELECT con.constraint_name, con.constraint_type, cc.column_name, \
+                        cc.position, con.r_owner, con.r_constraint_name, con.status \
+                 FROM all_constraints con \
+                 JOIN all_cons_columns cc \
+                   ON cc.owner = con.owner AND cc.constraint_name = con.constraint_name \
+                 WHERE con.owner = :1 AND con.table_name = :2 \
+                   AND con.constraint_type IN ('P', 'U', 'R', 'C') \
+                 ORDER BY con.constraint_type, con.constraint_name, cc.position",
+                vec![
+                    BindParam::input(BindValue::Text(o.clone())),
+                    BindParam::input(BindValue::Text(tbl.clone())),
+                ],
+            )
+        } else {
+            (
+                "SELECT con.constraint_name, con.constraint_type, cc.column_name, \
+                        cc.position, con.r_owner, con.r_constraint_name, con.status \
+                 FROM user_constraints con \
+                 JOIN user_cons_columns cc \
+                   ON cc.constraint_name = con.constraint_name \
+                 WHERE con.table_name = :1 \
+                   AND con.constraint_type IN ('P', 'U', 'R', 'C') \
+                 ORDER BY con.constraint_type, con.constraint_name, cc.position",
+                vec![BindParam::input(BindValue::Text(tbl.clone()))],
+            )
+        };
+        let constraints = self.run_query(cons_sql, cons_params, 500).await?;
+
+        let (stats_sql, stats_params) = if let Some(ref o) = owner_upper {
+            (
+                "SELECT num_rows, last_analyzed FROM all_tables WHERE owner = :1 AND table_name = :2",
+                vec![
+                    BindParam::input(BindValue::Text(o.clone())),
+                    BindParam::input(BindValue::Text(tbl.clone())),
+                ],
+            )
+        } else {
+            (
+                "SELECT num_rows, last_analyzed FROM user_tables WHERE table_name = :1",
+                vec![BindParam::input(BindValue::Text(tbl.clone()))],
+            )
+        };
+        let table_stats = self.run_query(stats_sql, stats_params, 1).await.ok();
+
+        Ok(json!({
+            "table_name": tbl,
+            "owner": owner_upper,
+            "columns": columns,
+            "constraints": constraints,
+            "stats": table_stats.and_then(|s| s.rows.into_iter().next()).map(|r| json!({
+                "num_rows_estimate": r.first().cloned().unwrap_or(Value::Null),
+                "last_analyzed": r.get(1).cloned().unwrap_or(Value::Null),
+            })),
+        }))
     }
 
     /// 取对象 DDL（DBMS_METADATA.GET_DDL，CLOB 会被驱动内联为 Text）。
@@ -302,11 +425,16 @@ impl Db {
         owner: Option<&str>,
     ) -> Result<String, DbError> {
         use ora_async::{BindParam, BindValue, OracleValue};
+        let ddl_type = match object_type {
+            "PACKAGE BODY" => "PACKAGE_BODY",
+            "MATERIALIZED VIEW" => "MATERIALIZED_VIEW",
+            other => other,
+        };
         let (sql, params) = match owner {
             Some(o) => (
                 "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) AS ddl FROM dual".to_string(),
                 vec![
-                    BindParam::input(BindValue::Text(object_type.to_string())),
+                    BindParam::input(BindValue::Text(ddl_type.to_string())),
                     BindParam::input(BindValue::Text(object_name.to_string())),
                     BindParam::input(BindValue::Text(o.to_string())),
                 ],
@@ -314,7 +442,7 @@ impl Db {
             None => (
                 "SELECT DBMS_METADATA.GET_DDL(:1, :2) AS ddl FROM dual".to_string(),
                 vec![
-                    BindParam::input(BindValue::Text(object_type.to_string())),
+                    BindParam::input(BindValue::Text(ddl_type.to_string())),
                     BindParam::input(BindValue::Text(object_name.to_string())),
                 ],
             ),
@@ -554,7 +682,14 @@ pub fn validate_dsn(dsn: &str) -> Result<(), DbError> {
     parse_dsn(dsn).map(|_| ())
 }
 
-/// 连接目标四元组（host, port, service, user），全部归一化到小写、去空白，
+/// DSN 目标类型：Service Name（默认）或 SID（`host[:port]/sid:<SID>`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DsnTarget {
+    Service(String),
+    Sid(String),
+}
+
+/// 连接目标四元组（host, port, target, user），全部归一化到小写、去空白，
 /// 用于 add_connection 的重复检测：域名/service 名/Oracle 用户名实际均不区分大小写。
 /// host 额外做 `localhost` → `127.0.0.1` 归一（最常见的等价写法）；
 /// DNS 别名（如 db01.example.com 与别名解析）不做外部网络解析判定，属已知边界。
@@ -562,28 +697,38 @@ pub fn target_key(
     user: &str,
     dsn: &str,
 ) -> Result<(String, u16, Option<String>, String), DbError> {
-    let (host, port, service) = parse_dsn(dsn)?;
+    let (host, port, target) = parse_dsn(dsn)?;
     let host = match host.trim().to_ascii_lowercase().as_str() {
         "localhost" => "127.0.0.1".to_string(),
         other => other.to_string(),
     };
+    let target_norm = target.map(|t| match t {
+        DsnTarget::Service(s) => s.trim().to_ascii_lowercase(),
+        DsnTarget::Sid(s) => format!("sid:{}", s.trim().to_ascii_lowercase()),
+    });
     Ok((
         host,
         port,
-        service.map(|s| s.trim().to_ascii_lowercase()),
+        target_norm,
         user.trim().to_ascii_lowercase(),
     ))
 }
 
-/// 解析 easy connect 串：`host[:port][/service]`。
+/// 解析 easy connect 串：`host[:port][/service]` 或 `host[:port]/sid:<SID>`。
 /// 驱动不支持 TNS 别名/描述串，这里是最小子集（不支持 IPv6 字面量）。
-fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<String>), DbError> {
+fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<DsnTarget>), DbError> {
     let dsn = dsn.trim();
     if dsn.is_empty() {
         return Err(DbError::Connect("empty dsn".into()));
     }
-    let (host_port, service) = match dsn.split_once('/') {
-        Some((hp, svc)) => (hp, Some(svc.to_string())),
+    let (host_port, target) = match dsn.split_once('/') {
+        Some((hp, raw)) => {
+            if let Some(sid) = raw.strip_prefix("sid:").or_else(|| raw.strip_prefix("SID:")) {
+                (hp, Some(DsnTarget::Sid(sid.to_string())))
+            } else {
+                (hp, Some(DsnTarget::Service(raw.to_string())))
+            }
+        }
         None => (dsn, None),
     };
     let (host, port) = match host_port.rsplit_once(':') {
@@ -603,14 +748,20 @@ fn parse_dsn(dsn: &str) -> Result<(String, u16, Option<String>), DbError> {
             "invalid host `{host}` in dsn `{dsn}` (expected hostname or IP)"
         )));
     }
-    if let Some(svc) = &service
-        && !is_host_like(svc)
-    {
-        return Err(DbError::Connect(format!(
-            "invalid service name `{svc}` in dsn `{dsn}`"
-        )));
+    match &target {
+        Some(DsnTarget::Service(svc)) if !is_host_like(svc) => {
+            return Err(DbError::Connect(format!(
+                "invalid service name `{svc}` in dsn `{dsn}`"
+            )));
+        }
+        Some(DsnTarget::Sid(sid)) if !is_host_like(sid) => {
+            return Err(DbError::Connect(format!(
+                "invalid SID `{sid}` in dsn `{dsn}`"
+            )));
+        }
+        _ => {}
     }
-    Ok((host, port, service))
+    Ok((host, port, target))
 }
 
 /// host/service 名仅允许字母数字与 . - _（拒绝空格、感叹号等垃圾输入）。
@@ -651,11 +802,24 @@ pub(crate) fn is_readonly_stmt(sql: &str) -> bool {
     w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
 }
 
+/// 跳过前导空白、`--` 行注释、`/* ... */` 块注释及 `(`，返回首个关键词切片（零分配）。
 #[inline]
 fn first_word(sql: &str) -> &str {
-    sql.trim_start()
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .find(|s| !s.is_empty())
+    let mut s = sql;
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix('(') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.split(|c: char| c.is_whitespace() || c == '(')
+        .find(|tok| !tok.is_empty())
         .unwrap_or("")
 }
 
@@ -950,5 +1114,38 @@ mod tests {
             Some("PKGNAME".to_string())
         );
         assert_eq!(extract_program_unit_name("SELECT 1 FROM dual"), None);
+    }
+
+    #[test]
+    fn parse_dsn_service_and_sid() {
+        assert_eq!(
+            parse_dsn("db.local:1522/ORCLPDB1").unwrap(),
+            ("db.local".to_string(), 1522, Some(DsnTarget::Service("ORCLPDB1".to_string())))
+        );
+        assert_eq!(
+            parse_dsn("db.local/sid:ORCL").unwrap(),
+            ("db.local".to_string(), 1521, Some(DsnTarget::Sid("ORCL".to_string())))
+        );
+        assert_eq!(
+            parse_dsn("db.local:1521/SID:XE").unwrap(),
+            ("db.local".to_string(), 1521, Some(DsnTarget::Sid("XE".to_string())))
+        );
+        assert_ne!(
+            target_key("hr", "localhost/ORCL").unwrap(),
+            target_key("hr", "127.0.0.1/sid:ORCL").unwrap()
+        );
+        assert_eq!(
+            target_key("HR", "localhost/orcl").unwrap(),
+            target_key("hr", "127.0.0.1:1521/ORCL").unwrap()
+        );
+    }
+
+    #[test]
+    fn is_readonly_stmt_skips_leading_comments() {
+        assert!(is_readonly_stmt("-- header\nSELECT 1 FROM dual"));
+        assert!(is_readonly_stmt("/* hint */ WITH cte AS (SELECT 1 FROM dual) SELECT * FROM cte"));
+        assert!(is_readonly_stmt("  -- c1\n/* c2 */ (select 1 from dual)"));
+        assert!(!is_readonly_stmt("-- header\nDELETE FROM emp"));
+        assert!(!is_readonly_stmt("/* comment */ UPDATE emp SET a = 1"));
     }
 }

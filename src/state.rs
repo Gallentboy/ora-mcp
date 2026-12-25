@@ -32,14 +32,26 @@ pub struct Session {
 pub struct AppState {
     book: Arc<std::sync::RwLock<ConnectionBook>>,
     session: Arc<RwLock<Option<Session>>>,
+    read_only: bool,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(book: ConnectionBook) -> Self {
+        Self::new_with_mode(book, false)
+    }
+
+    pub fn new_with_mode(book: ConnectionBook, read_only: bool) -> Self {
         Self {
             book: Arc::new(std::sync::RwLock::new(book)),
             session: Arc::new(RwLock::new(None)),
+            read_only,
         }
+    }
+
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     #[inline(always)]
@@ -120,6 +132,107 @@ impl AppState {
             Ok(p) => (true, Some(p), None),
             Err(e) => {
                 tracing::error!("persist connection `{name}` failed: {e}");
+                (false, None, Some(e))
+            }
+        };
+        drop(lock);
+        Ok(AddOutcome {
+            saved,
+            saved_to,
+            save_error,
+        })
+    }
+
+    /// 删除已存连接（文件锁内重读 → 删除 → 落盘）。
+    pub fn try_remove_connection(&self, name: &str) -> Result<AddOutcome, String> {
+        let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
+        let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
+
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before remove failed: {e}; 基于内存视图继续")
+                }
+            }
+        }
+
+        if !book.remove(name) {
+            return Err(format!(
+                "connection `{name}` not found; call `connections_list` to see available ones"
+            ));
+        }
+
+        let (saved, saved_to, save_error) = match book.save() {
+            Ok(p) => (true, Some(p), None),
+            Err(e) => {
+                tracing::error!("persist removal of `{name}` failed: {e}");
+                (false, None, Some(e))
+            }
+        };
+        drop(lock);
+        Ok(AddOutcome {
+            saved,
+            saved_to,
+            save_error,
+        })
+    }
+
+    /// 更新已存连接（文件锁内重读 → 校验存在与目标查重 → 更新 → 落盘）。
+    pub fn try_update_connection(
+        &self,
+        name: &str,
+        def: ConnectionDef,
+    ) -> Result<AddOutcome, String> {
+        let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
+        let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
+
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before update failed: {e}; 基于内存视图继续")
+                }
+            }
+        }
+
+        if !book.entries().contains_key(name) {
+            return Err(format!(
+                "connection `{name}` not found; call `connections_list` or `add_connection`"
+            ));
+        }
+
+        let new_key = crate::db::target_key(&def.user, &def.dsn).map_err(|e| e.to_string())?;
+        for (existing_name, existing) in book.entries() {
+            if existing_name == name {
+                continue;
+            }
+            if let Ok(key) = crate::db::target_key(&existing.user, &existing.dsn)
+                && key == new_key
+            {
+                return Err(format!(
+                    "another connection `{existing_name}` already targets the same \
+                     database (user/host/port/service)"
+                ));
+            }
+        }
+
+        book.update(name, def);
+
+        let (saved, saved_to, save_error) = match book.save() {
+            Ok(p) => (true, Some(p), None),
+            Err(e) => {
+                tracing::error!("persist update of `{name}` failed: {e}");
                 (false, None, Some(e))
             }
         };

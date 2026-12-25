@@ -22,8 +22,21 @@ use crate::db::ExecOutcome;
 use crate::error::DbError;
 use crate::state::AppState;
 
-/// 本服务器支持的对象类型（需求范围：表/视图/存储过程/函数/序列）。
-const OBJECT_TYPES: [&str; 5] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION", "SEQUENCE"];
+/// 本服务器支持的对象类型。
+const OBJECT_TYPES: [&str; 12] = [
+    "TABLE",
+    "VIEW",
+    "PROCEDURE",
+    "FUNCTION",
+    "SEQUENCE",
+    "PACKAGE",
+    "PACKAGE BODY",
+    "TRIGGER",
+    "INDEX",
+    "TYPE",
+    "SYNONYM",
+    "MATERIALIZED VIEW",
+];
 
 pub struct OraMcp {
     state: AppState,
@@ -222,6 +235,114 @@ impl OraMcp {
         }
     }
 
+    /// Remove a saved named connection from the config file.
+    /// If it is currently active, disconnects the session first.
+    #[tool(description = "Delete a saved named database connection from the config file.")]
+    async fn remove_connection(
+        &self,
+        Parameters(args): Parameters<ConnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = args.connection_name.trim();
+        let outcome = self
+            .state
+            .try_remove_connection(name)
+            .map_err(|msg| McpError::invalid_params(msg, None))?;
+        let was_active = match self.state.session().await {
+            Ok(s) => s.name() == name,
+            Err(_) => false,
+        };
+        if was_active && let Some(session) = self.state.take_session().await {
+            session.db.close();
+        }
+        Ok(text_result(json!({
+            "removed": true,
+            "connection_name": name,
+            "disconnected_active_session": was_active,
+            "saved": outcome.saved,
+            "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
+            "save_error": outcome.save_error,
+        })))
+    }
+
+    /// Update an existing saved named connection (user/password/dsn) and persist it.
+    #[tool(description = "Update an existing saved named database connection (user, password, dsn).")]
+    async fn update_connection(
+        &self,
+        Parameters(args): Parameters<AddConnectionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = args.connection_name.trim().to_string();
+        if name.is_empty() {
+            return Err(McpError::invalid_params("connection_name must not be empty", None));
+        }
+        crate::db::validate_dsn(&args.dsn).map_err(DbError::into_mcp)?;
+        let def = ConnectionDef {
+            user: args.user.trim().to_string(),
+            password: Some(args.password.clone()),
+            dsn: args.dsn.trim().to_string(),
+        };
+        let outcome = self
+            .state
+            .try_update_connection(&name, def.clone())
+            .map_err(|msg| McpError::invalid_params(msg, None))?;
+        Ok(text_result(json!({
+            "updated": true,
+            "connection_name": name,
+            "user": def.user,
+            "dsn": def.dsn,
+            "saved": outcome.saved,
+            "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
+            "save_error": outcome.save_error,
+        })))
+    }
+
+    /// Test connectivity to a saved named connection without switching the active session.
+    #[tool(description = "Test connectivity to a saved named connection without changing the active session.")]
+    async fn test_connection(
+        &self,
+        Parameters(args): Parameters<ConnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let (_, def) = self.state.get_connection(&args.connection_name).ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "connection `{}` not found; call `connections_list` to see available ones",
+                    args.connection_name
+                ),
+                None,
+            )
+        })?;
+        let password = def.effective_password(&args.connection_name).ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "no password for connection `{}`: set `password` or ORA_MCP_PASSWORD_{}",
+                    args.connection_name,
+                    env_suffix(&args.connection_name)
+                ),
+                None,
+            )
+        })?;
+        let start = std::time::Instant::now();
+        match crate::db::Db::connect(&def.user, &password, &def.dsn).await {
+            Ok((db, banner)) => {
+                let elapsed_ms = start.elapsed().as_millis();
+                db.close();
+                Ok(text_result(json!({
+                    "ok": true,
+                    "connection_name": args.connection_name,
+                    "dsn": def.dsn,
+                    "elapsed_ms": elapsed_ms,
+                    "database_banner": banner,
+                })))
+            }
+            Err(e) => Ok(text_result(json!({
+                "ok": false,
+                "connection_name": args.connection_name,
+                "dsn": def.dsn,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "error": e.to_string(),
+            }))),
+        }
+    }
+
     /// Query connection and pool statistics for the active database session or a specified connection name.
     /// Returns local pool metrics (max_size, allocated, idle available, in-use, waiting)
     /// and Oracle server-side session metrics (current user sessions, active sessions, total sessions).
@@ -304,6 +425,12 @@ impl OraMcp {
         &self,
         Parameters(args): Parameters<ExecuteSqlArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); writes are disabled",
+                None,
+            ));
+        }
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!(
             "execute_sql ({}): {}",
@@ -329,11 +456,19 @@ impl OraMcp {
     /// Execute an entire SQL script file (equivalent to CLI `@file.sql`).
     /// Automatically splits statements by `;` and `/` (for PL/SQL blocks and procedures),
     /// commits each statement on success, and supports both UTF-8 and GBK/GB18030 encodings.
-    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, commits, and reports execution details.")]
+    /// Set `dry_run: true` to parse and preview statement boundaries without executing.
+    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, commits, and supports dry_run preview.")]
     async fn execute_sql_file(
         &self,
         Parameters(args): Parameters<ExecuteSqlFileArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let dry_run = args.dry_run.unwrap_or(false);
+        if !dry_run && self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); use dry_run=true to preview only",
+                None,
+            ));
+        }
         let path = std::path::Path::new(&args.file_path);
         if !path.is_file() {
             return Err(McpError::invalid_params(
@@ -364,7 +499,28 @@ impl OraMcp {
             return Ok(text_result(json!({
                 "file_path": args.file_path,
                 "total_statements": 0,
+                "dry_run": dry_run,
                 "message": "file is empty or contains only comments",
+            })));
+        }
+
+        if dry_run {
+            let previews: Vec<_> = stmts
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    json!({
+                        "statement_index": idx + 1,
+                        "readonly": crate::db::is_readonly_stmt(&s.sql),
+                        "sql_preview": OneLine(&s.sql, 120).to_string(),
+                    })
+                })
+                .collect();
+            return Ok(text_result(json!({
+                "file_path": args.file_path,
+                "dry_run": true,
+                "total_statements": stmts.len(),
+                "statements": previews,
             })));
         }
 
@@ -431,9 +587,11 @@ impl OraMcp {
     // 元数据
     // ------------------------------------------------------------------
 
-    /// List schema objects of type TABLE, VIEW, PROCEDURE, FUNCTION or SEQUENCE.
+    /// List schema objects (tables, views, procedures, functions, sequences, packages,
+    /// package bodies, triggers, indexes, types, synonyms, materialized views).
     /// `filter` is a SQL LIKE pattern on the object name (default matches everything).
-    #[tool(description = "List schema objects (tables, views, procedures, functions, sequences) with name, type and status.")]
+    /// Specify `owner` to query `ALL_OBJECTS` across schemas.
+    #[tool(description = "List schema objects (TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW) with name, type and status.")]
     async fn list_objects(
         &self,
         Parameters(args): Parameters<ListObjectsArgs>,
@@ -456,13 +614,35 @@ impl OraMcp {
         let filter = args.filter.clone().unwrap_or_else(|| "%".to_string());
 
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
-        tracing::info!("list_objects ({}): types={:?}", session.name(), types);
+        tracing::info!("list_objects ({}): types={:?} owner={:?}", session.name(), types, args.owner);
         let result = session
             .db()
-            .list_objects(&types, &filter)
+            .list_objects(&types, &filter, args.owner.as_deref())
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
+    }
+
+    /// Describe a table or view with structured columns, comments, constraints,
+    /// and estimated row count. Much more compact than `get_ddl`.
+    #[tool(description = "Describe a table or view: columns, data types, nullability, defaults, comments, constraints (PK/UK/FK/CHK), and estimated row count.")]
+    async fn describe_table(
+        &self,
+        Parameters(args): Parameters<DescribeTableArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        tracing::info!(
+            "describe_table ({}): {} owner={:?}",
+            session.name(),
+            args.table_name,
+            args.owner
+        );
+        let info = session
+            .db()
+            .describe_table(&args.table_name, args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(info))
     }
 
     /// Get the DDL of a table, view, procedure, function or sequence
@@ -598,19 +778,31 @@ pub struct ExecuteSqlFileArgs {
     pub file_path: String,
     /// Whether to stop execution immediately when a statement fails (default true).
     pub stop_on_error: Option<bool>,
+    /// If true, only parse and preview statements without executing them (default false).
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListObjectsArgs {
-    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE. Optional (all types).
+    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW. Optional (all types).
     pub object_type: Option<String>,
     /// SQL LIKE pattern on the object name, e.g. `EMP%`. Default matches everything.
     pub filter: Option<String>,
+    /// Optional owner schema. When provided, queries `ALL_OBJECTS` instead of `USER_OBJECTS`.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeTableArgs {
+    /// The table or view name to describe.
+    pub table_name: String,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetDdlArgs {
-    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE.
+    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW.
     pub object_type: String,
     /// The object name.
     pub object_name: String,

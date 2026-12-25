@@ -36,7 +36,19 @@ async fn main() {
         None => tracing::info!("connections config: not located, starting with empty book"),
     }
 
-    let handler = server::OraMcp::new(state::AppState::new(book));
+    let read_only = std::env::args().any(|a| a == "--read-only")
+        || matches!(
+            std::env::var("ORA_MCP_READ_ONLY")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        );
+    if read_only {
+        tracing::info!("running in READ-ONLY mode (writes disabled)");
+    }
+
+    let handler = server::OraMcp::new(state::AppState::new_with_mode(book, read_only));
     let (stdin, stdout) = stdio();
     let running = match handler.serve((stdin, stdout)).await {
         Ok(r) => r,
