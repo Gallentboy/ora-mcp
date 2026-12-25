@@ -1,7 +1,7 @@
-//! MCP 工具层：24 个工具 + ServerHandler 装配。
+//! MCP 工具层：25 个工具 + ServerHandler 装配。
 //!
 //! - 连接/多会话：connections_list / add_connection / update_connection / remove_connection / test_connection / connect / disconnect / sessions_list / connection_stats
-//! - 查询/LOB：query / read_lob_chunk
+//! - 查询/LOB/导出：query / export_csv / read_lob_chunk
 //! - 执行/事务：execute_sql / execute_sql_file / begin_tx / commit / rollback
 //! - 元数据/诊断：list_objects / describe_table / get_indexes / get_relationships / search_source / get_ddl / explain_plan / db_health_check
 
@@ -445,6 +445,40 @@ impl OraMcp {
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
+    }
+
+    /// Stream the result of a read-only SQL query (SELECT or WITH) directly to a CSV file.
+    /// `file_path` is required and must be explicitly provided by the caller.
+    /// Refuses to overwrite existing files by default (`overwrite: false`).
+    #[tool(description = "Stream a read-only SQL query (SELECT / WITH) directly to a CSV file at the caller-specified `file_path` (required; refuses to overwrite unless `overwrite: true`). Returns summary metadata without row contents. Default max_rows 100000, hard cap 1000000.")]
+    async fn export_csv(
+        &self,
+        Parameters(args): Parameters<ExportCsvArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let delimiter = args.effective_delimiter()?;
+        let opts = crate::db::CsvExportOptions {
+            file_path: &args.file_path,
+            max_rows: args.effective_max_rows(),
+            header: args.header.unwrap_or(true),
+            delimiter,
+            overwrite: args.overwrite.unwrap_or(false),
+            utf8_bom: args.utf8_bom.unwrap_or(false),
+            timeout_secs: args.timeout_secs,
+        };
+        let params = args.params.as_deref().unwrap_or(&[]);
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        tracing::info!(
+            "export_csv ({}): {} -> {}",
+            session.name(),
+            OneLine(&args.sql, 120),
+            args.file_path
+        );
+        let result = session
+            .db()
+            .export_csv(&args.sql, params, &opts)
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(serde_json::to_value(result).unwrap_or_default()))
     }
 
     /// Execute a write statement: DDL (CREATE/ALTER/DROP), DML (INSERT/UPDATE/DELETE/MERGE)
@@ -928,7 +962,7 @@ impl OraMcp {
     }
 }
 
-#[tool_handler(name = "ora-mcp", version = "1.1.1")]
+#[tool_handler(name = "ora-mcp", version = "1.2.0")]
 impl rmcp::ServerHandler for OraMcp {}
 
 // ----------------------------------------------------------------------
@@ -988,6 +1022,54 @@ pub struct QueryArgs {
 impl QueryArgs {
     fn effective_max_rows(&self) -> usize {
         self.max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS)
+    }
+}
+
+/// CSV 导出行数上限：默认 100,000，硬上限 1,000,000。
+const DEFAULT_EXPORT_MAX_ROWS: usize = 100_000;
+const HARD_EXPORT_MAX_ROWS: usize = 1_000_000;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExportCsvArgs {
+    /// The read-only SQL statement (SELECT or WITH).
+    pub sql: String,
+    /// Required destination CSV file path explicitly chosen by the caller.
+    pub file_path: String,
+    /// Optional positional bind parameters (`:1`, `:2`, ...). Supports null, bool, number, string.
+    pub params: Option<Vec<serde_json::Value>>,
+    /// Maximum number of rows to export (default 100000, capped at 1000000).
+    pub max_rows: Option<usize>,
+    /// Whether to write a header row with column names (default true).
+    pub header: Option<bool>,
+    /// Single-byte ASCII field delimiter (default ","). Supports e.g. "\t", ";", "|".
+    pub delimiter: Option<String>,
+    /// Whether to overwrite an existing file (default false; returns an error if the file exists).
+    pub overwrite: Option<bool>,
+    /// Whether to prepend a UTF-8 BOM for Excel compatibility (default false).
+    pub utf8_bom: Option<bool>,
+    /// Optional query timeout in seconds (clamped to 1..=300).
+    pub timeout_secs: Option<u64>,
+}
+
+impl ExportCsvArgs {
+    fn effective_max_rows(&self) -> usize {
+        self.max_rows
+            .unwrap_or(DEFAULT_EXPORT_MAX_ROWS)
+            .clamp(1, HARD_EXPORT_MAX_ROWS)
+    }
+
+    fn effective_delimiter(&self) -> Result<u8, McpError> {
+        let Some(raw) = self.delimiter.as_deref() else {
+            return Ok(b',');
+        };
+        let bytes = raw.as_bytes();
+        if bytes.len() != 1 || !bytes[0].is_ascii() || matches!(bytes[0], b'\r' | b'\n' | b'"' | 0) {
+            return Err(McpError::invalid_params(
+                format!("invalid CSV delimiter `{raw}`: must be a single ASCII character other than quote, newline, or NUL"),
+                None,
+            ));
+        }
+        Ok(bytes[0])
     }
 }
 

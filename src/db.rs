@@ -1302,6 +1302,347 @@ async fn run_query_on_conn(
     })
 }
 
+/// CSV 导出选项（路径必须由调用方显式指定，不提供默认路径）。
+pub struct CsvExportOptions<'a> {
+    pub file_path: &'a str,
+    pub max_rows: usize,
+    pub header: bool,
+    pub delimiter: u8,
+    pub overwrite: bool,
+    pub utf8_bom: bool,
+    pub timeout_secs: Option<u64>,
+}
+
+/// CSV 导出结果摘要（不回传行数据，保护 LLM 上下文窗口）。
+#[derive(Debug, Serialize)]
+pub struct CsvExportResult {
+    pub exported: bool,
+    pub file_path: String,
+    pub column_count: usize,
+    pub columns: Vec<String>,
+    pub row_count: usize,
+    pub bytes_written: u64,
+    pub truncated: bool,
+    pub encoding: &'static str,
+    pub utf8_bom: bool,
+    pub delimiter: String,
+    pub elapsed_ms: u128,
+}
+
+/// 临时文件守卫：除非显式 `disarm()`（rename 成功后），否则在 drop 时删除未完成的 `.part` 文件。
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+static CSV_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// RFC 4180 单字段写入：含分隔符、`"`、`\r`、`\n` 时以双引号包裹并将 `"` 转义为 `""`。
+fn write_csv_field(out: &mut String, field: &str, delimiter: u8) {
+    let needs_quote = field
+        .bytes()
+        .any(|b| b == delimiter || b == b'"' || b == b'\r' || b == b'\n');
+    if !needs_quote {
+        out.push_str(field);
+        return;
+    }
+    out.push('"');
+    for ch in field.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+/// 将 `OracleValue` 按完整精度/内容写入 CSV 行缓冲（不做 4000 字符截断）。
+fn write_csv_value(out: &mut String, v: &ora_async::OracleValue, delimiter: u8) {
+    use ora_async::OracleValue;
+    use std::fmt::Write as _;
+    match v {
+        OracleValue::Null | OracleValue::Cursor(_) => {}
+        OracleValue::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        OracleValue::Float(f) => {
+            let _ = write!(out, "{f}");
+        }
+        OracleValue::Number(d) => {
+            let _ = write!(out, "{d}");
+        }
+        OracleValue::Boolean(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+        }
+        OracleValue::Text(s) => write_csv_field(out, s, delimiter),
+        OracleValue::Binary(b) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.reserve(b.len() * 2);
+            for &byte in b {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        OracleValue::Date(d) => {
+            let _ = write!(out, "{d}");
+        }
+        OracleValue::Timestamp(t) => {
+            let _ = write!(out, "{t}");
+        }
+        OracleValue::TimestampTz(t) => {
+            let s = t.to_rfc3339();
+            write_csv_field(out, &s, delimiter);
+        }
+    }
+}
+
+/// 校验输出路径并创建同目录唯一临时文件（默认不覆盖已存在文件）。
+fn prepare_csv_temp_file(raw_path: &str, overwrite: bool) -> Result<(std::path::PathBuf, std::path::PathBuf, std::fs::File), DbError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::Sql("`file_path` must not be empty".into()));
+    }
+    if trimmed.contains('\0') {
+        return Err(DbError::Sql("`file_path` must not contain null bytes".into()));
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    if target.is_dir() {
+        return Err(DbError::Sql(format!(
+            "`file_path` points to a directory: {trimmed}"
+        )));
+    }
+    if target.exists() && !overwrite {
+        return Err(DbError::Sql(format!(
+            "output file already exists: {trimmed}. Pass a different `file_path` or set `overwrite: true`."
+        )));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(DbError::Sql(format!(
+            "parent directory does not exist: {}",
+            parent.display()
+        )));
+    }
+    let seq = CSV_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".part.{}.{seq}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| DbError::Sql(format!("failed to create temp file {}: {e}", tmp_path.display())))?;
+    Ok((target, tmp_path, file))
+}
+
+async fn export_csv_on_conn(
+    conn: &mut ora_async::Conn,
+    sql: &str,
+    params: &[ora_async::BindParam],
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    opts: &CsvExportOptions<'_>,
+) -> Result<(Vec<String>, usize, u64, bool), DbError> {
+    use std::io::Write as _;
+
+    let mut rs = if params.is_empty() {
+        conn.query(sql).await.map_err(db_error_from)?
+    } else {
+        conn.query_with_params_ref(sql, params)
+            .await
+            .map_err(db_error_from)?
+    };
+
+    let columns: Vec<String> = rs.columns().iter().map(|c| c.name.clone()).collect();
+    let mut bytes_written: u64 = 0;
+
+    if opts.utf8_bom {
+        const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        if let Err(e) = writer.write_all(BOM) {
+            let _ = rs.close().await;
+            return Err(DbError::Sql(format!("failed to write CSV BOM: {e}")));
+        }
+        bytes_written += BOM.len() as u64;
+    }
+
+    let mut line_buf = String::with_capacity(256);
+    if opts.header {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                line_buf.push(opts.delimiter as char);
+            }
+            write_csv_field(&mut line_buf, col, opts.delimiter);
+        }
+        line_buf.push('\n');
+        if let Err(e) = writer.write_all(line_buf.as_bytes()) {
+            let _ = rs.close().await;
+            return Err(DbError::Sql(format!("failed to write CSV header: {e}")));
+        }
+        bytes_written += line_buf.len() as u64;
+    }
+
+    let mut row_count = 0usize;
+    let mut truncated = false;
+    loop {
+        match rs.next_row().await {
+            Ok(Some(row)) => {
+                line_buf.clear();
+                for (idx, val) in row.values().iter().enumerate() {
+                    if idx > 0 {
+                        line_buf.push(opts.delimiter as char);
+                    }
+                    write_csv_value(&mut line_buf, val, opts.delimiter);
+                }
+                line_buf.push('\n');
+                if let Err(e) = writer.write_all(line_buf.as_bytes()) {
+                    let _ = rs.close().await;
+                    return Err(DbError::Sql(format!("failed to write CSV row: {e}")));
+                }
+                bytes_written += line_buf.len() as u64;
+                row_count += 1;
+                if row_count >= opts.max_rows {
+                    truncated = true;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = rs.close().await;
+                return Err(db_error_from(e));
+            }
+        }
+    }
+    let _ = rs.close().await;
+    Ok((columns, row_count, bytes_written, truncated))
+}
+
+impl Db {
+    /// 流式执行只读查询并原子写入指定路径的 CSV 文件（O(1) 内存占用）。
+    pub async fn export_csv(
+        &self,
+        sql: &str,
+        params: &[Value],
+        opts: &CsvExportOptions<'_>,
+    ) -> Result<CsvExportResult, DbError> {
+        use std::io::Write as _;
+
+        require_readonly(sql)?;
+        let bind_params: Vec<ora_async::BindParam> = params
+            .iter()
+            .map(|v| json_to_bind_param(v, self.supports_sql_bool))
+            .collect::<Result<_, _>>()?;
+
+        let (target_path, tmp_path, file) = prepare_csv_temp_file(opts.file_path, opts.overwrite)?;
+        let mut tmp_guard = TempFileGuard {
+            path: Some(tmp_path.clone()),
+        };
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let start = std::time::Instant::now();
+
+        let timeout_dur = opts
+            .timeout_secs
+            .map(|s| std::time::Duration::from_secs(s.clamp(1, 300)));
+
+        let (columns, row_count, bytes_written, truncated) = {
+            let mut guard = self.tx_conn.lock().await;
+            if let Some(conn) = guard.take() {
+                let mut tx_guard = TxConnDropGuard {
+                    conn: Some(conn),
+                    in_tx_flag: &self.in_tx_flag,
+                };
+                let conn_ref = tx_guard
+                    .conn
+                    .as_mut()
+                    .ok_or_else(|| DbError::Sql("transaction connection unavailable".into()))?;
+                let fut = export_csv_on_conn(conn_ref, sql, &bind_params, &mut writer, opts);
+                let res = match timeout_dur {
+                    Some(dur) => match tokio::time::timeout(dur, fut).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            return Err(DbError::Sql(format!(
+                                "export_csv timed out after {}s (transaction connection reset)",
+                                dur.as_secs()
+                            )));
+                        }
+                    },
+                    None => fut.await,
+                };
+                match res {
+                    Ok(ok) => {
+                        *guard = tx_guard.conn.take();
+                        ok
+                    }
+                    Err(e) => {
+                        if !matches!(&e, DbError::Connect(_)) {
+                            *guard = tx_guard.conn.take();
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                drop(guard);
+                let mut conn = self.checkout_raw().await.map_err(db_error_from)?;
+                let fut = export_csv_on_conn(&mut conn, sql, &bind_params, &mut writer, opts);
+                match timeout_dur {
+                    Some(dur) => match tokio::time::timeout(dur, fut).await {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            let _raw = deadpool::managed::Object::take(conn);
+                            return Err(DbError::Sql(format!(
+                                "export_csv timed out after {}s (connection discarded)",
+                                dur.as_secs()
+                            )));
+                        }
+                    },
+                    None => fut.await?,
+                }
+            }
+        };
+
+        writer
+            .flush()
+            .map_err(|e| DbError::Sql(format!("failed to flush CSV file: {e}")))?;
+        drop(writer);
+
+        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
+            DbError::Sql(format!(
+                "failed to finalize CSV file {}: {e}",
+                target_path.display()
+            ))
+        })?;
+        tmp_guard.disarm();
+
+        let delimiter_str = String::from(opts.delimiter as char);
+        Ok(CsvExportResult {
+            exported: true,
+            file_path: target_path.to_string_lossy().into_owned(),
+            column_count: columns.len(),
+            columns,
+            row_count,
+            bytes_written,
+            truncated,
+            encoding: "utf-8",
+            utf8_bom: opts.utf8_bom,
+            delimiter: delimiter_str,
+            elapsed_ms: start.elapsed().as_millis(),
+        })
+    }
+}
+
 impl Db {
 
     /// 获取当前本地连接池的状态（死锁无争用，原子读取内存计数）
@@ -2399,5 +2740,75 @@ mod tests {
             extract_program_unit_name("ALTER TABLE t ADD (type VARCHAR2(20))"),
             None
         );
+    }
+
+    #[test]
+    fn csv_field_and_value_formatting() {
+        let mut buf = String::new();
+        write_csv_field(&mut buf, "plain", b',');
+        assert_eq!(buf, "plain");
+
+        buf.clear();
+        write_csv_field(&mut buf, "a,b", b',');
+        assert_eq!(buf, "\"a,b\"");
+
+        buf.clear();
+        write_csv_field(&mut buf, "say \"hi\"\nline2", b',');
+        assert_eq!(buf, "\"say \"\"hi\"\"\nline2\"");
+
+        // Tab delimiter does not quote commas, does quote tabs.
+        buf.clear();
+        write_csv_field(&mut buf, "a,b", b'\t');
+        assert_eq!(buf, "a,b");
+        buf.clear();
+        write_csv_field(&mut buf, "a\tb", b'\t');
+        assert_eq!(buf, "\"a\tb\"");
+
+        // Text > CELL_TEXT_MAX is NOT truncated in CSV export.
+        let long_text = "x".repeat(CELL_TEXT_MAX + 50);
+        buf.clear();
+        write_csv_value(&mut buf, &ora_async::OracleValue::Text(long_text.clone()), b',');
+        assert_eq!(buf.len(), long_text.len());
+
+        // Null is empty; Binary is lowercase hex.
+        buf.clear();
+        write_csv_value(&mut buf, &ora_async::OracleValue::Null, b',');
+        assert_eq!(buf, "");
+        buf.clear();
+        write_csv_value(&mut buf, &ora_async::OracleValue::Binary(vec![0x0a, 0xff]), b',');
+        assert_eq!(buf, "0aff");
+    }
+
+    #[test]
+    fn prepare_csv_temp_file_validation() {
+        assert!(prepare_csv_temp_file("", false).is_err());
+        assert!(prepare_csv_temp_file("   ", false).is_err());
+        assert!(prepare_csv_temp_file("a\0b.csv", false).is_err());
+
+        let base = std::env::temp_dir().join(format!(
+            "ora_mcp_csv_test_{}_{}",
+            std::process::id(),
+            CSV_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Directory rejected
+        assert!(prepare_csv_temp_file(&base.to_string_lossy(), true).is_err());
+
+        // Missing parent directory rejected
+        let missing_parent = base.join("no_such_dir").join("out.csv");
+        assert!(prepare_csv_temp_file(&missing_parent.to_string_lossy(), false).is_err());
+
+        // Existing file refused when overwrite=false, allowed when overwrite=true
+        let existing = base.join("exists.csv");
+        std::fs::write(&existing, "old").unwrap();
+        let err = prepare_csv_temp_file(&existing.to_string_lossy(), false).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+
+        let (_, tmp_path, file) = prepare_csv_temp_file(&existing.to_string_lossy(), true).unwrap();
+        drop(file);
+        assert!(tmp_path.exists());
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
