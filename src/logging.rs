@@ -29,7 +29,7 @@ use tracing_subscriber::{
 /// 进程 PID：首次使用时取一次，全局复用。
 static PID: OnceLock<u32> = OnceLock::new();
 
-#[inline(always)]
+#[inline]
 fn pid() -> u32 {
     *PID.get_or_init(std::process::id)
 }

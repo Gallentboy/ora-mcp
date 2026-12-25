@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use crate::error::{Error, Result};
 
+#[inline]
 pub fn decode_date(data: &[u8]) -> Result<NaiveDate> {
     if data.len() < 7 {
         return Err(Error::Decode("date buffer less than 7 bytes".into()));
@@ -15,10 +16,8 @@ pub fn decode_date(data: &[u8]) -> Result<NaiveDate> {
         .ok_or_else(|| Error::Decode(format!("invalid date components: {year}-{month}-{day}")))
 }
 
+#[inline]
 pub fn decode_datetime(data: &[u8]) -> Result<NaiveDateTime> {
-    if data.len() < 7 {
-        return Err(Error::Decode("datetime buffer less than 7 bytes".into()));
-    }
     let date = decode_date(data)?;
     let hour = (data[4] as u32).saturating_sub(1);
     let minute = (data[5] as u32).saturating_sub(1);
@@ -51,6 +50,7 @@ pub fn decode_datetime_tz(data: &[u8]) -> Result<DateTime<Utc>> {
     }
 }
 
+#[inline]
 pub fn encode_date(date: NaiveDate) -> [u8; 7] {
     let year = date.year();
     let century = (year / 100) + 100;
@@ -66,6 +66,7 @@ pub fn encode_date(date: NaiveDate) -> [u8; 7] {
     ]
 }
 
+#[inline]
 pub fn encode_datetime(dt: NaiveDateTime) -> [u8; 11] {
     let year = dt.year();
     let century = (year / 100) + 100;

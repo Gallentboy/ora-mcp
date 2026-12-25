@@ -35,32 +35,32 @@ impl ConnectionDef {
         if let Some(p) = &self.password {
             return Some(p.clone());
         }
-        if let Ok(v) = std::env::var(password_env_var(name)) {
-            if !v.is_empty() {
-                return Some(v);
-            }
+        if let Ok(v) = std::env::var(password_env_var(name))
+            && !v.is_empty()
+        {
+            return Some(v);
         }
-        let legacy_key = format!(
-            "SQLCL_MCP_PASSWORD_{}",
-            name.to_ascii_uppercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect::<String>()
-        );
+        let legacy_key = format!("SQLCL_MCP_PASSWORD_{}", env_suffix(name));
         std::env::var(legacy_key).ok().filter(|v| !v.is_empty())
     }
 }
 
+/// 连接名 -> 密码环境变量后缀（如 `hr-dev` -> `HR_DEV`）。
+pub(crate) fn env_suffix(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
 /// 密码环境变量名（如 ORA_MCP_PASSWORD_HR_DEV）。
-#[inline(always)]
 pub fn password_env_var(name: &str) -> String {
-    format!(
-        "ORA_MCP_PASSWORD_{}",
-        name.to_ascii_uppercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>()
-    )
+    format!("ORA_MCP_PASSWORD_{}", env_suffix(name))
 }
 
 /// connections_list 返回给 LLM 的条目——绝不包含密码。
@@ -143,7 +143,6 @@ impl ConnectionBook {
         bincode::deserialize(&payload).map_err(|e| format!("deserialize: {e}"))
     }
 
-    #[inline]
     fn empty_at(path: &Path) -> Self {
         Self {
             path: Some(path.to_path_buf()),
@@ -157,11 +156,12 @@ impl ConnectionBook {
 
     /// 名称过滤（大小写不敏感子串匹配）。
     pub fn list(&self, filter: Option<&str>) -> Vec<ConnectionSummary> {
+        let filter_lower = filter.filter(|f| !f.is_empty()).map(str::to_lowercase);
         self.connections
             .iter()
-            .filter(|(name, _)| match filter {
-                Some(f) if !f.is_empty() => name.to_lowercase().contains(&f.to_lowercase()),
-                _ => true,
+            .filter(|(name, _)| match &filter_lower {
+                Some(f) => name.to_lowercase().contains(f.as_str()),
+                None => true,
             })
             .map(|(name, def)| ConnectionSummary {
                 name: name.clone(),
@@ -171,20 +171,17 @@ impl ConnectionBook {
             .collect()
     }
 
-    #[inline(always)]
     pub fn get(&self, name: &str) -> Option<(&String, &ConnectionDef)> {
         self.connections.get_key_value(name)
     }
 
     /// 全量条目视图（重复检测遍历用）。
-    #[inline(always)]
     pub fn entries(&self) -> &BTreeMap<String, ConnectionDef> {
         &self.connections
     }
 
     /// 插入新连接；名称已存在返回 false 且不改动（同名替换已禁用）。
     /// 调用方（AppState::try_add_connection）在同一把写锁内先做查重。
-    #[inline]
     pub fn insert_new(&mut self, name: &str, def: ConnectionDef) -> bool {
         if self.connections.contains_key(name) {
             return false;
@@ -193,10 +190,18 @@ impl ConnectionBook {
         true
     }
 
-    /// 移除指定名称的连接；不存在返回 None。
-    #[inline]
-    pub fn remove(&mut self, name: &str) -> Option<ConnectionDef> {
-        self.connections.remove(name)
+    /// 删除命名连接；不存在返回 false。
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.connections.remove(name).is_some()
+    }
+
+    /// 更新已有命名连接；不存在返回 false 且不改动。
+    pub fn update(&mut self, name: &str, def: ConnectionDef) -> bool {
+        if !self.connections.contains_key(name) {
+            return false;
+        }
+        self.connections.insert(name.to_string(), def);
+        true
     }
 
     /// 原子落盘（tmp + rename，写一半崩溃不损坏现有配置）。
@@ -211,11 +216,11 @@ impl ConnectionBook {
             s.push(".tmp");
             PathBuf::from(s)
         };
-        let payload = bincode::serialize(self).map_err(|e| format!("serialize: {e}"))?;
+        let mut payload = bincode::serialize(self).map_err(|e| format!("serialize: {e}"))?;
         let salt = random_salt();
-        let mut payload = payload;
         xor_keystream(&salt, &mut payload);
-        let mut bytes = Self::BINARY_MAGIC.to_vec();
+        let mut bytes = Vec::with_capacity(Self::BINARY_MAGIC.len() + salt.len() + payload.len());
+        bytes.extend_from_slice(Self::BINARY_MAGIC);
         bytes.extend_from_slice(&salt);
         bytes.extend_from_slice(&payload);
         std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -234,7 +239,6 @@ impl ConnectionBook {
 }
 
 /// 二进制所在目录（默认配置与日志的同级目录）。logging.rs 复用。
-#[inline(always)]
 pub(crate) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
 }
@@ -311,5 +315,78 @@ impl BookLock {
             return None; // 拿不到锁：退化为无锁（rename 原子性仍保证读到完整文件）
         }
         Some(BookLock(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_filters_case_insensitively() {
+        let mut book = ConnectionBook::default();
+        book.insert_new(
+            "Prod-Oracle",
+            ConnectionDef {
+                user: "u1".into(),
+                password: None,
+                dsn: "h1/s1".into(),
+            },
+        );
+        book.insert_new(
+            "dev_db",
+            ConnectionDef {
+                user: "u2".into(),
+                password: None,
+                dsn: "h2/s2".into(),
+            },
+        );
+        assert_eq!(book.list(None).len(), 2);
+        assert_eq!(book.list(Some("")).len(), 2);
+        let prod = book.list(Some("ORACLE"));
+        assert_eq!(prod.len(), 1);
+        assert_eq!(prod[0].name, "Prod-Oracle");
+        assert!(book.list(Some("missing")).is_empty());
+    }
+
+    #[test]
+    fn remove_and_update_connections() {
+        let mut book = ConnectionBook::default();
+        assert!(!book.remove("nope"));
+        assert!(!book.update(
+            "nope",
+            ConnectionDef {
+                user: "u".into(),
+                password: None,
+                dsn: "h/s".into(),
+            }
+        ));
+        assert!(book.insert_new(
+            "app",
+            ConnectionDef {
+                user: "u1".into(),
+                password: Some("p1".into()),
+                dsn: "h1/s1".into(),
+            }
+        ));
+        assert!(book.update(
+            "app",
+            ConnectionDef {
+                user: "u2".into(),
+                password: Some("p2".into()),
+                dsn: "h2/s2".into(),
+            }
+        ));
+        assert_eq!(book.get("app").unwrap().1.user, "u2");
+        assert!(book.remove("app"));
+        assert!(book.get("app").is_none());
+    }
+
+    #[test]
+    fn env_suffix_normalization() {
+        assert_eq!(env_suffix("hr-dev.01"), "HR_DEV_01");
+        assert_eq!(env_suffix("prod_2026"), "PROD_2026");
+        assert_eq!(env_suffix(""), "");
+        assert_eq!(env_suffix("库-1"), "__1");
     }
 }

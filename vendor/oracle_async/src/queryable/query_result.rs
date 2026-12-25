@@ -43,16 +43,25 @@ impl<'a> QueryResult<'a> {
         }
     }
 
+    #[inline]
     pub fn columns(&self) -> &[ColumnMeta] {
         &self.columns
     }
 
+    #[inline]
     pub fn rows_affected(&self) -> u64 {
         self.rows_affected
     }
 
+    #[inline]
     pub fn cursor_id(&self) -> u16 {
         self.cursor_id
+    }
+
+    /// 是否存在待接续的隐式结果集（Msg 27 / `DBMS_SQL.RETURN_RESULT`）。
+    #[inline]
+    pub fn has_implicit(&self) -> bool {
+        !self.implicit.is_empty()
     }
 
     /// Abort query execution by sending a TNS Break Marker packet.

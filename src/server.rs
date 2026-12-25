@@ -22,8 +22,21 @@ use crate::db::ExecOutcome;
 use crate::error::DbError;
 use crate::state::AppState;
 
-/// 本服务器支持的对象类型（需求范围：表/视图/存储过程/函数/序列）。
-const OBJECT_TYPES: [&str; 5] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION", "SEQUENCE"];
+/// 本服务器支持的对象类型。
+const OBJECT_TYPES: [&str; 12] = [
+    "TABLE",
+    "VIEW",
+    "PROCEDURE",
+    "FUNCTION",
+    "SEQUENCE",
+    "PACKAGE",
+    "PACKAGE BODY",
+    "TRIGGER",
+    "INDEX",
+    "TYPE",
+    "SYNONYM",
+    "MATERIALIZED VIEW",
+];
 
 pub struct OraMcp {
     state: AppState,
@@ -85,11 +98,7 @@ impl OraMcp {
             .state
             .try_add_connection(&name, def.clone())
             .map_err(|msg| McpError::invalid_params(msg, None))?;
-        let (saved, saved_to, save_error) = (
-            outcome.saved,
-            outcome.saved_to.map(|p| p.display().to_string()),
-            outcome.save_error,
-        );
+        let (saved, save_error) = (outcome.saved, outcome.save_error);
         tracing::info!(
             "add_connection: {name} as {} @ {} (saved={saved})",
             def.user,
@@ -103,7 +112,6 @@ impl OraMcp {
                 self.state.set_session(&name, db, banner.clone()).await;
                 Ok(text_result(json!({
                     "saved": saved,
-                    "saved_to": saved_to,
                     "save_error": save_error,
                     "connected": true,
                     "connection_name": name,
@@ -118,7 +126,6 @@ impl OraMcp {
                 tracing::warn!("add_connection `{name}` connect check failed: {e}");
                 Ok(text_result(json!({
                     "saved": saved,
-                    "saved_to": saved_to,
                     "save_error": save_error,
                     "connected": false,
                     "connect_error": e.to_string(),
@@ -198,13 +205,18 @@ impl OraMcp {
         })))
     }
 
-    /// Disconnect the current database session. Safe to call when already disconnected.
-    #[tool(description = "Disconnect the current database session.")]
+    /// Disconnect the active database session, or a specific open session by name.
+    /// Safe to call when already disconnected.
+    #[tool(description = "Disconnect the active database session (or a named open session).")]
     async fn disconnect(
         &self,
-        Parameters(_): Parameters<DisconnectArgs>,
+        Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        match self.state.take_session().await {
+        let taken = match args.connection_name.as_deref() {
+            Some(name) => self.state.take_session_by_name(name).await,
+            None => self.state.take_session().await,
+        };
+        match taken {
             Some(session) => {
                 let name = session.name.clone();
                 let since = session.connected_at;
@@ -217,48 +229,134 @@ impl OraMcp {
                 })))
             }
             None => Ok(text_result(
-                json!({ "disconnected": false, "note": "no active session" }),
+                json!({ "disconnected": false, "note": "no matching open session" }),
             )),
         }
     }
 
-    /// Remove a saved named database connection from the configuration file.
-    /// If the removed connection is currently active, its session is also disconnected.
-    #[tool(description = "Remove a saved named database connection from the configuration. If it is currently active, disconnects its session as well.")]
+    /// List all currently open database sessions, active flag, transaction state, and pool stats.
+    #[tool(description = "List all currently open database sessions (multi-session view), showing which is active and whether a transaction is open.")]
+    async fn sessions_list(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let sessions = self.state.list_active_sessions().await;
+        Ok(text_result(json!({
+            "count": sessions.len(),
+            "sessions": sessions,
+        })))
+    }
+
+    /// Remove a saved named connection from the config file.
+    /// If it has an open session (active or background), closes it too.
+    #[tool(description = "Delete a saved named database connection from the config file.")]
     async fn remove_connection(
         &self,
-        Parameters(args): Parameters<RemoveConnectionArgs>,
+        Parameters(args): Parameters<ConnectArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let name = args.connection_name.trim().to_string();
-        if name.is_empty() {
-            return Err(McpError::invalid_params("connection_name must not be empty", None));
-        }
-
+        let name = args.connection_name.trim();
         let outcome = self
             .state
-            .remove_connection(&name)
+            .try_remove_connection(name)
             .map_err(|msg| McpError::invalid_params(msg, None))?;
-
-        let disconnected_active_session = if let Some(session) = self.state.take_session_if_named(&name).await {
+        let disconnected = if let Some(session) = self.state.take_session_by_name(name).await {
             session.db.close();
             true
         } else {
             false
         };
-
-        tracing::info!(
-            "remove_connection: {name} (saved={}, disconnected_active_session={disconnected_active_session})",
-            outcome.saved
-        );
-
         Ok(text_result(json!({
             "removed": true,
             "connection_name": name,
+            "disconnected_session": disconnected,
             "saved": outcome.saved,
-            "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
             "save_error": outcome.save_error,
-            "disconnected_active_session": disconnected_active_session,
         })))
+    }
+
+    /// Update an existing saved named connection (user/password/dsn) and persist it.
+    #[tool(description = "Update an existing saved named database connection (user, password, dsn).")]
+    async fn update_connection(
+        &self,
+        Parameters(args): Parameters<AddConnectionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = args.connection_name.trim().to_string();
+        if name.is_empty() {
+            return Err(McpError::invalid_params("connection_name must not be empty", None));
+        }
+        crate::db::validate_dsn(&args.dsn).map_err(DbError::into_mcp)?;
+        let def = ConnectionDef {
+            user: args.user.trim().to_string(),
+            password: Some(args.password.clone()),
+            dsn: args.dsn.trim().to_string(),
+        };
+        let outcome = self
+            .state
+            .try_update_connection(&name, def.clone())
+            .map_err(|msg| McpError::invalid_params(msg, None))?;
+        let invalidated_session = if let Some(session) = self.state.take_session_by_name(&name).await {
+            session.db.close();
+            true
+        } else {
+            false
+        };
+        Ok(text_result(json!({
+            "updated": true,
+            "connection_name": name,
+            "user": def.user,
+            "dsn": def.dsn,
+            "invalidated_open_session": invalidated_session,
+            "saved": outcome.saved,
+            "save_error": outcome.save_error,
+        })))
+    }
+
+    /// Test connectivity to a saved named connection without switching the active session.
+    #[tool(description = "Test connectivity to a saved named connection without changing the active session.")]
+    async fn test_connection(
+        &self,
+        Parameters(args): Parameters<ConnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let (_, def) = self.state.get_connection(&args.connection_name).ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "connection `{}` not found; call `connections_list` to see available ones",
+                    args.connection_name
+                ),
+                None,
+            )
+        })?;
+        let password = def.effective_password(&args.connection_name).ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "no password for connection `{}`: set `password` or ORA_MCP_PASSWORD_{}",
+                    args.connection_name,
+                    env_suffix(&args.connection_name)
+                ),
+                None,
+            )
+        })?;
+        let start = std::time::Instant::now();
+        match crate::db::Db::connect(&def.user, &password, &def.dsn).await {
+            Ok((db, banner)) => {
+                let elapsed_ms = start.elapsed().as_millis();
+                db.close();
+                Ok(text_result(json!({
+                    "ok": true,
+                    "connection_name": args.connection_name,
+                    "dsn": def.dsn,
+                    "elapsed_ms": elapsed_ms,
+                    "database_banner": banner,
+                })))
+            }
+            Err(e) => Ok(text_result(json!({
+                "ok": false,
+                "connection_name": args.connection_name,
+                "dsn": def.dsn,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "error": e.to_string(),
+            }))),
+        }
     }
 
     /// Query connection and pool statistics for the active database session or a specified connection name.
@@ -274,19 +372,19 @@ impl OraMcp {
         // 尝试获取当前活跃会话
         let session = self.state.session().await.ok();
 
-        if let Some(session) = &session {
-            if requested_name.is_none() || requested_name == Some(session.name()) {
-                let pool_stats = session.db().pool_stats();
-                let user_name = session.db().session_info().await.map(|i| i.username).unwrap_or_default();
-                let server_stats = session.db().server_stats(&user_name).await;
+        if let Some(session) = &session
+            && (requested_name.is_none() || requested_name == Some(session.name()))
+        {
+            let pool_stats = session.db().pool_stats();
+            let user_name = session.db().session_info().await.map(|i| i.username).unwrap_or_default();
+            let server_stats = session.db().server_stats(&user_name).await;
 
-                return Ok(text_result(json!({
-                    "connection_name": session.name(),
-                    "is_active_session": true,
-                    "pool": pool_stats,
-                    "server_sessions": server_stats,
-                })));
-            }
+            return Ok(text_result(json!({
+                "connection_name": session.name(),
+                "is_active_session": true,
+                "pool": pool_stats,
+                "server_sessions": server_stats,
+            })));
         }
 
         // 如果没有活跃会话，或者请求了非活跃的已存连接
@@ -317,119 +415,136 @@ impl OraMcp {
     /// Execute a read-only SQL statement (SELECT or WITH).
     /// Returns columns, rows as JSON values, and a truncated flag.
     /// The result is capped at max_rows rows; narrow the query when truncated.
-    #[tool(description = "Execute a read-only SQL query (SELECT / WITH) and return rows. DDL, DML and PLSQL must use `execute_sql`.")]
+    #[tool(description = "Execute a read-only SQL query (SELECT / WITH) and return rows. Supports optional positional bind `params` (:1, :2, ...) and `timeout_secs`. DDL, DML and PLSQL must use `execute_sql`.")]
     async fn query(
         &self,
         Parameters(args): Parameters<QueryArgs>,
     ) -> Result<CallToolResult, McpError> {
         let max_rows = args.effective_max_rows();
-        let budget = args.effective_output_budget();
+        let params = args.params.as_deref().unwrap_or(&[]);
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!("query ({}): {}", session.name(), OneLine(&args.sql, 120));
         let result = session
             .db()
-            .query(&args.sql, max_rows, budget)
+            .query_with_options(&args.sql, max_rows, params, args.timeout_secs)
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
     }
 
-    /// Execute DDL, DML, or anonymous PLSQL block(s) against the connected database (auto-committed on success; compiler errors reported).
-    /// Automatically handles single or multiple statements (separated by `;` or `/`),
-    /// strips trailing semicolons to prevent ORA-00911, and executes all statements reliably.
-    #[tool(description = "Execute DDL, DML, or anonymous PLSQL block(s) against the connected database (auto-committed on success; compiler errors reported). Seamlessly supports single or multiple statements with/without semicolons. Read-only queries must use `query`.")]
+    /// Execute a write statement: DDL (CREATE/ALTER/DROP), DML (INSERT/UPDATE/DELETE/MERGE)
+    /// or an anonymous PLSQL block (BEGIN...END;). Successful DML and PLSQL blocks are
+    /// committed automatically. For stored program units (procedure/function/package/
+    /// trigger/view) compiler errors from USER_ERRORS are reported. DBMS_OUTPUT is not
+    /// captured.
+    #[tool(description = "Execute DDL, DML, or an anonymous PLSQL block against the connected database (auto-committed when no explicit transaction is active; compiler errors reported). Set `capture_output: true` to read DBMS_OUTPUT lines.")]
     async fn execute_sql(
         &self,
         Parameters(args): Parameters<ExecuteSqlArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let stmts = crate::sql_splitter::split_oracle_script(&args.sql);
-        if stmts.is_empty() {
-            return Err(McpError::invalid_params("sql must not be empty", None));
+        if self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); writes are disabled",
+                None,
+            ));
         }
-
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
         tracing::info!(
-            "execute_sql ({}): {} statement(s): {}",
+            "execute_sql ({}): {}",
             session.name(),
-            stmts.len(),
             OneLine(&args.sql, 120)
         );
-
-        let mut total_rows_affected = 0u64;
-        let mut dml_count = 0;
-        let mut ddl_count = 0;
-        let mut plsql_count = 0;
-        let mut all_dbms_output: Vec<String> = Vec::new();
-
-        for (idx, stmt) in stmts.iter().enumerate() {
-            let outcome = session
-                .db()
-                .execute(&stmt.sql)
-                .await
-                .map_err(|e| {
-                    if stmts.len() > 1 {
-                        McpError::invalid_params(
-                            format!(
-                                "statement #{} of {} failed: {e}\nSQL: {}",
-                                idx + 1,
-                                stmts.len(),
-                                stmt.sql
-                            ),
-                            None,
-                        )
-                    } else {
-                        e.into_mcp()
-                    }
-                })?;
-
-            match outcome {
-                ExecOutcome::DdlOk => ddl_count += 1,
-                ExecOutcome::RowsAffected { count } => {
-                    dml_count += 1;
-                    total_rows_affected += count;
-                }
-                ExecOutcome::Plsql { dbms_output } => {
-                    plsql_count += 1;
-                    all_dbms_output.extend(dbms_output);
+        let capture_output = args.capture_output.unwrap_or(false);
+        let (outcome, committed) = session
+            .db()
+            .execute_with_options(&args.sql, capture_output)
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(match outcome {
+            ExecOutcome::DdlOk => json!({ "status": "ok", "kind": "ddl" }),
+            ExecOutcome::RowsAffected { count } => {
+                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": committed })
+            }
+            ExecOutcome::Plsql {
+                dbms_output,
+                implicit_rows,
+            } => {
+                if implicit_rows.is_empty() {
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": committed })
+                } else {
+                    json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "implicit_rows": implicit_rows, "committed": committed })
                 }
             }
-        }
+        }))
+    }
 
-        if stmts.len() == 1 {
-            let res = if plsql_count > 0 {
-                json!({
-                    "status": "ok",
-                    "kind": "plsql",
-                    "committed": true,
-                    "dbms_output": all_dbms_output,
-                })
-            } else if dml_count > 0 {
-                json!({ "status": "ok", "kind": "dml", "rows_affected": total_rows_affected, "committed": true })
-            } else {
-                json!({ "status": "ok", "kind": "ddl" })
-            };
-            return Ok(text_result(res));
+    /// Begin an explicit transaction on the active session.
+    /// While active, `execute_sql` does not auto-commit and `query` sees uncommitted writes.
+    #[tool(description = "Begin an explicit transaction on the active session (disables auto-commit until `commit` or `rollback`).")]
+    async fn begin_tx(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); transactions disabled",
+                None,
+            ));
         }
-
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().begin_tx().await.map_err(DbError::into_mcp)?;
         Ok(text_result(json!({
-            "status": "ok",
-            "statements_executed": stmts.len(),
-            "ddl_statements": ddl_count,
-            "dml_statements": dml_count,
-            "rows_affected": total_rows_affected,
+            "in_transaction": true,
+            "connection_name": session.name(),
+        })))
+    }
+
+    /// Commit the active explicit transaction and return its connection to the pool.
+    #[tool(description = "Commit the active explicit transaction started with `begin_tx`.")]
+    async fn commit(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().commit_tx().await.map_err(DbError::into_mcp)?;
+        Ok(text_result(json!({
             "committed": true,
-            "dbms_output": all_dbms_output,
+            "in_transaction": false,
+            "connection_name": session.name(),
+        })))
+    }
+
+    /// Roll back the active explicit transaction and return its connection to the pool.
+    #[tool(description = "Roll back the active explicit transaction started with `begin_tx`.")]
+    async fn rollback(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().rollback_tx().await.map_err(DbError::into_mcp)?;
+        Ok(text_result(json!({
+            "rolled_back": true,
+            "in_transaction": false,
+            "connection_name": session.name(),
         })))
     }
 
     /// Execute an entire SQL script file (equivalent to CLI `@file.sql`).
     /// Automatically splits statements by `;` and `/` (for PL/SQL blocks and procedures),
     /// commits each statement on success, and supports both UTF-8 and GBK/GB18030 encodings.
-    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, commits, and reports execution details.")]
+    /// Set `dry_run: true` to parse and preview statement boundaries without executing.
+    #[tool(description = "Execute an entire SQL script file (equivalent to CLI `@file.sql`). Automatically handles statement boundaries, PL/SQL blocks, commits, and supports dry_run preview.")]
     async fn execute_sql_file(
         &self,
         Parameters(args): Parameters<ExecuteSqlFileArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let dry_run = args.dry_run.unwrap_or(false);
+        if !dry_run && self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); use dry_run=true to preview only",
+                None,
+            ));
+        }
         let path = std::path::Path::new(&args.file_path);
         if !path.is_file() {
             return Err(McpError::invalid_params(
@@ -443,10 +558,11 @@ impl OraMcp {
         })?;
 
         // 优先尝试 UTF-8 解码；若包含非法字符，自动回退到 GB18030（Oracle 中文脚本经典编码）
-        let script_text = match String::from_utf8(bytes.clone()) {
+        let script_text = match String::from_utf8(bytes) {
             Ok(s) => s,
-            Err(_) => {
-                let (cow, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
+            Err(e) => {
+                let raw = e.into_bytes();
+                let (cow, _, had_errors) = encoding_rs::GB18030.decode(&raw);
                 if had_errors {
                     tracing::warn!("file {} had decode errors under both UTF-8 and GB18030", args.file_path);
                 }
@@ -459,7 +575,28 @@ impl OraMcp {
             return Ok(text_result(json!({
                 "file_path": args.file_path,
                 "total_statements": 0,
+                "dry_run": dry_run,
                 "message": "file is empty or contains only comments",
+            })));
+        }
+
+        if dry_run {
+            let previews: Vec<_> = stmts
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    json!({
+                        "statement_index": idx + 1,
+                        "readonly": crate::db::is_readonly_stmt(&s.sql),
+                        "sql_preview": OneLine(&s.sql, 120).to_string(),
+                    })
+                })
+                .collect();
+            return Ok(text_result(json!({
+                "file_path": args.file_path,
+                "dry_run": true,
+                "total_statements": stmts.len(),
+                "statements": previews,
             })));
         }
 
@@ -480,7 +617,7 @@ impl OraMcp {
         for (idx, stmt) in stmts.iter().enumerate() {
             executed_count += 1;
             let res = if crate::db::is_readonly_stmt(&stmt.sql) {
-                session.db().query(&stmt.sql, 1, 16 * 1024).await.map(|_| ExecOutcome::DdlOk)
+                session.db().query(&stmt.sql, 1).await.map(|_| ExecOutcome::DdlOk)
             } else {
                 session.db().execute(&stmt.sql).await
             };
@@ -526,37 +663,62 @@ impl OraMcp {
     // 元数据
     // ------------------------------------------------------------------
 
-    /// List schema objects of type TABLE, VIEW, PROCEDURE, FUNCTION or SEQUENCE.
+    /// List schema objects (tables, views, procedures, functions, sequences, packages,
+    /// package bodies, triggers, indexes, types, synonyms, materialized views).
     /// `filter` is a SQL LIKE pattern on the object name (default matches everything).
-    #[tool(description = "List schema objects (tables, views, procedures, functions, sequences) with name, type and status.")]
+    /// Specify `owner` to query `ALL_OBJECTS` across schemas.
+    #[tool(description = "List schema objects (TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW) with name, type and status.")]
     async fn list_objects(
         &self,
         Parameters(args): Parameters<ListObjectsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let types: Vec<&str> = match &args.object_type {
+        let types: Vec<&'static str> = match &args.object_type {
             Some(t) => {
-                let t = t.to_ascii_uppercase();
-                if !OBJECT_TYPES.contains(&t.as_str()) {
+                let Some(&matched) = OBJECT_TYPES
+                    .iter()
+                    .find(|&&k| k.eq_ignore_ascii_case(t))
+                else {
                     return Err(McpError::invalid_params(
                         format!("object_type must be one of {OBJECT_TYPES:?}"),
                         None,
                     ));
-                }
-                // 泛型生命周期：借道 String 的 'static 泄漏（白名单值，仅 5 个）
-                vec![Box::leak(t.into_boxed_str())]
+                };
+                vec![matched]
             }
             None => OBJECT_TYPES.to_vec(),
         };
         let filter = args.filter.clone().unwrap_or_else(|| "%".to_string());
 
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
-        tracing::info!("list_objects ({}): types={:?}", session.name(), types);
+        tracing::info!("list_objects ({}): types={:?} owner={:?}", session.name(), types, args.owner);
         let result = session
             .db()
-            .list_objects(&types, &filter)
+            .list_objects(&types, &filter, args.owner.as_deref())
             .await
             .map_err(DbError::into_mcp)?;
         Ok(query_result_json(&result))
+    }
+
+    /// Describe a table or view with structured columns, comments, constraints,
+    /// and estimated row count. Much more compact than `get_ddl`.
+    #[tool(description = "Describe a table or view: columns, data types, nullability, defaults, comments, constraints (PK/UK/FK/CHK), and estimated row count.")]
+    async fn describe_table(
+        &self,
+        Parameters(args): Parameters<DescribeTableArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        tracing::info!(
+            "describe_table ({}): {} owner={:?}",
+            session.name(),
+            args.table_name,
+            args.owner
+        );
+        let info = session
+            .db()
+            .describe_table(&args.table_name, args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(info))
     }
 
     /// Get the DDL of a table, view, procedure, function or sequence
@@ -595,32 +757,150 @@ impl OraMcp {
     // ------------------------------------------------------------------
 
     /// Generate the execution plan of a SQL statement using
-    /// EXPLAIN PLAN FOR + DBMS_XPLAN.DISPLAY. Format: BASIC / TYPICAL / ALL
-    /// (default ALL, which includes predicates and cardinality estimates).
-    #[tool(description = "Show the Oracle execution plan of a SQL statement (EXPLAIN PLAN). Use it to analyze query performance.")]
+    /// EXPLAIN PLAN FOR + DBMS_XPLAN.DISPLAY, or inspect an actual cursor plan
+    /// via DBMS_XPLAN.DISPLAY_CURSOR when `sql_id` is provided.
+    #[tool(description = "Show the Oracle execution plan of a SQL statement (`sql` via EXPLAIN PLAN) or actual runtime plan (`sql_id` via DISPLAY_CURSOR).")]
     async fn explain_plan(
         &self,
         Parameters(args): Parameters<ExplainPlanArgs>,
     ) -> Result<CallToolResult, McpError> {
         let format = args.effective_format();
         let session = self.state.session().await.map_err(DbError::into_mcp)?;
-        tracing::info!(
-            "explain_plan ({}): {}",
-            session.name(),
-            OneLine(&args.sql, 120)
-        );
-        let plan = session
-            .db()
-            .explain_plan(&args.sql, &format)
-            .await
-            .map_err(DbError::into_mcp)?;
+        let plan = if let Some(sql_id) = args.sql_id.as_deref() {
+            tracing::info!("explain_plan cursor ({}): sql_id={sql_id}", session.name());
+            session
+                .db()
+                .explain_cursor(sql_id, &format)
+                .await
+                .map_err(DbError::into_mcp)?
+        } else {
+            let Some(sql) = args.sql.as_deref() else {
+                return Err(McpError::invalid_params(
+                    "provide either `sql` (EXPLAIN PLAN) or `sql_id` (DISPLAY_CURSOR)",
+                    None,
+                ));
+            };
+            tracing::info!("explain_plan ({}): {}", session.name(), OneLine(sql, 120));
+            session
+                .db()
+                .explain_plan(sql, &format)
+                .await
+                .map_err(DbError::into_mcp)?
+        };
         Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
             plan,
         )]))
     }
+
+    /// List indexes and their ordered columns (optionally filtered by table_name/owner).
+    #[tool(description = "List indexes and ordered index columns for a table or schema.")]
+    async fn get_indexes(
+        &self,
+        Parameters(args): Parameters<TableScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .get_indexes(args.table_name.as_deref(), args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// List foreign-key relationships referencing or referenced by a table or schema.
+    #[tool(description = "List foreign-key relationships (child -> parent) for a table or schema.")]
+    async fn get_relationships(
+        &self,
+        Parameters(args): Parameters<TableScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .get_relationships(args.table_name.as_deref(), args.owner.as_deref())
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// Search PL/SQL source code (`USER_SOURCE` / `ALL_SOURCE`) by case-insensitive substring.
+    #[tool(description = "Search PL/SQL source code (USER_SOURCE/ALL_SOURCE) for a keyword.")]
+    async fn search_source(
+        &self,
+        Parameters(args): Parameters<SearchSourceArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.keyword.trim().is_empty() {
+            return Err(McpError::invalid_params("keyword must not be empty", None));
+        }
+        let max_rows = args.max_rows.unwrap_or(100).clamp(1, HARD_MAX_ROWS);
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let result = session
+            .db()
+            .search_source(
+                args.keyword.trim(),
+                args.owner.as_deref(),
+                args.object_name.as_deref(),
+                max_rows,
+            )
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(query_result_json(&result))
+    }
+
+    /// Run a database health diagnostic: invalid objects, compiler errors,
+    /// and (when privileged) locked object count and blocking sessions.
+    #[tool(description = "Run a health check: INVALID objects, USER_ERRORS, and (if privileged) locked objects & blocking sessions.")]
+    async fn db_health_check(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let report = session
+            .db()
+            .db_health_check()
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(report))
+    }
+
+    /// Read a chunk of a large CLOB or BLOB column using `DBMS_LOB.GETLENGTH` and `DBMS_LOB.SUBSTR`.
+    /// `offset` is 1-based; CLOB chunks are capped at 1000 chars (UTF-8 safe) and BLOB chunks at 512 bytes (hex).
+    #[tool(description = "Read a chunk of a large CLOB/BLOB column (paginated via 1-based `offset` and `length`).")]
+    async fn read_lob_chunk(
+        &self,
+        Parameters(args): Parameters<ReadLobChunkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let is_blob = match args.kind.as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some(k) if k.eq_ignore_ascii_case("CLOB") => false,
+            Some(k) if k.eq_ignore_ascii_case("BLOB") => true,
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("kind must be `CLOB` or `BLOB`, got `{other}`"),
+                    None,
+                ));
+            }
+        };
+        let default_len = if is_blob { 512 } else { 1000 };
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let res = session
+            .db()
+            .read_lob_chunk(
+                args.owner.as_deref(),
+                &args.table_name,
+                &args.column_name,
+                &args.where_clause,
+                args.params.as_deref().unwrap_or(&[]),
+                args.offset.unwrap_or(1),
+                args.length.unwrap_or(default_len),
+                is_blob,
+            )
+            .await
+            .map_err(DbError::into_mcp)?;
+        Ok(text_result(res))
+    }
 }
 
-#[tool_handler(name = "ora-mcp", version = "1.0.0")]
+#[tool_handler(name = "ora-mcp", version = "1.1.0")]
 impl rmcp::ServerHandler for OraMcp {}
 
 // ----------------------------------------------------------------------
@@ -656,12 +936,6 @@ pub struct AddConnectionArgs {
 pub struct DisconnectArgs {}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct RemoveConnectionArgs {
-    /// The saved connection name to remove.
-    pub connection_name: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConnectionStatsArgs {
     /// Optional connection name. If omitted, returns stats for the currently active database session.
     pub connection_name: Option<String>,
@@ -677,30 +951,15 @@ pub struct QueryArgs {
     pub sql: String,
     /// Maximum number of rows to return (default 200, capped at 2000).
     pub max_rows: Option<usize>,
-    /// Total output size budget in KB (default 48, capped at 512). When the
-    /// serialized rows exceed this budget, collection stops at a complete row
-    /// boundary and `truncated=true` with reason `output_budget` is returned —
-    /// add WHERE filters, select fewer columns, or paginate.
-    pub output_budget_kb: Option<usize>,
+    /// Optional positional bind parameters (`:1`, `:2`, ...). Supports null, bool, number, string.
+    pub params: Option<Vec<serde_json::Value>>,
+    /// Optional query timeout in seconds (clamped to 1..=300).
+    pub timeout_secs: Option<u64>,
 }
 
-/// 输出体积预算：默认 48KB（多数 MCP 客户端对单次工具响应的硬上限在
-/// 25~100KB，54KB 截断即客户端侧限制——预算在其之下保证 JSON 完整）。
-const DEFAULT_OUTPUT_BUDGET_KB: usize = 48;
-const HARD_OUTPUT_BUDGET_KB: usize = 512;
-
 impl QueryArgs {
-    #[inline(always)]
     fn effective_max_rows(&self) -> usize {
         self.max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS)
-    }
-
-    #[inline(always)]
-    fn effective_output_budget(&self) -> usize {
-        self.output_budget_kb
-            .unwrap_or(DEFAULT_OUTPUT_BUDGET_KB)
-            .clamp(1, HARD_OUTPUT_BUDGET_KB)
-            * 1024
     }
 }
 
@@ -708,6 +967,8 @@ impl QueryArgs {
 pub struct ExecuteSqlArgs {
     /// The statement to execute: DDL, DML, or an anonymous PLSQL block.
     pub sql: String,
+    /// If true and executing a PL/SQL block, enable and drain `DBMS_OUTPUT` lines (default false).
+    pub capture_output: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -716,19 +977,71 @@ pub struct ExecuteSqlFileArgs {
     pub file_path: String,
     /// Whether to stop execution immediately when a statement fails (default true).
     pub stop_on_error: Option<bool>,
+    /// If true, only parse and preview statements without executing them (default false).
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListObjectsArgs {
-    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE. Optional (all types).
+    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW. Optional (all types).
     pub object_type: Option<String>,
     /// SQL LIKE pattern on the object name, e.g. `EMP%`. Default matches everything.
     pub filter: Option<String>,
+    /// Optional owner schema. When provided, queries `ALL_OBJECTS` instead of `USER_OBJECTS`.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeTableArgs {
+    /// The table or view name to describe.
+    pub table_name: String,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TableScopeArgs {
+    /// Optional table name filter.
+    pub table_name: Option<String>,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchSourceArgs {
+    /// Case-insensitive substring to search for in PL/SQL source lines.
+    pub keyword: String,
+    /// Optional owner schema; defaults to the current user (`USER_SOURCE`).
+    pub owner: Option<String>,
+    /// Optional object name filter (exact match, uppercased).
+    pub object_name: Option<String>,
+    /// Maximum matching lines to return (default 100, capped at 2000).
+    pub max_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReadLobChunkArgs {
+    /// Table name containing the LOB column (unqualified identifier).
+    pub table_name: String,
+    /// LOB column name to read.
+    pub column_name: String,
+    /// Required SQL WHERE condition selecting the target row (e.g. `id = :1`). Must not contain `;`.
+    pub where_clause: String,
+    /// Optional positional bind parameters (`:1`, `:2`, ...) for `where_clause`.
+    pub params: Option<Vec<serde_json::Value>>,
+    /// Optional owner schema; defaults to the current user.
+    pub owner: Option<String>,
+    /// 1-based start offset in chars (CLOB) or bytes (BLOB). Default 1.
+    pub offset: Option<usize>,
+    /// Chunk length: default/max 4000 chars for CLOB, 512 bytes for BLOB.
+    pub length: Option<usize>,
+    /// LOB type: `CLOB` (default) or `BLOB`.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetDdlArgs {
-    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE.
+    /// One of TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW.
     pub object_type: String,
     /// The object name.
     pub object_name: String,
@@ -738,9 +1051,11 @@ pub struct GetDdlArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExplainPlanArgs {
-    /// The SQL statement to explain.
-    pub sql: String,
-    /// DBMS_XPLAN display format: BASIC, TYPICAL or ALL. Default ALL.
+    /// The SQL statement to explain (used with EXPLAIN PLAN when `sql_id` is omitted).
+    pub sql: Option<String>,
+    /// Optional Oracle SQL_ID to inspect actual runtime plan via `DBMS_XPLAN.DISPLAY_CURSOR`.
+    pub sql_id: Option<String>,
+    /// DBMS_XPLAN display format: BASIC, TYPICAL, ALL or SERIAL. Default ALL.
     pub format: Option<String>,
 }
 
@@ -764,27 +1079,15 @@ impl ExplainPlanArgs {
 // ----------------------------------------------------------------------
 
 /// 统一以 JSON 文本内容返回（对 LLM 最易读、也带结构）。
-#[inline(always)]
 fn text_result(v: serde_json::Value) -> CallToolResult {
     CallToolResult::success(vec![rmcp::model::ContentBlock::text(v.to_string())])
 }
 
 fn query_result_json(r: &crate::db::QueryResult) -> CallToolResult {
-    let mut v = json!({
-        "columns": r.columns,
-        "rows": r.rows,
-        "row_count": r.row_count,
-        "truncated": r.truncated,
-        "approx_bytes": r.approx_bytes,
+    let text = serde_json::to_string(r).unwrap_or_else(|e| {
+        json!({ "error": format!("serialize query result: {e}") }).to_string()
     });
-    if let Some(reason) = r.truncation_reason {
-        v["truncation_reason"] = json!(reason);
-        v["hint"] = json!(match reason {
-            "output_budget" => "output size budget reached; add WHERE filters, select fewer columns, or raise output_budget_kb",
-            _ => "row limit reached; add WHERE filters or paginate",
-        });
-    }
-    text_result(v)
+    CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)])
 }
 
 /// 惰性单行流式格式化包装器（零堆分配，避免在非目标日志级别下提前分配 String）：
@@ -825,14 +1128,7 @@ impl<'a> std::fmt::Display for OneLine<'a> {
     }
 }
 
-/// 连接名 -> 密码环境变量后缀（与 config.rs 的规则保持一致）。
-#[inline]
-fn env_suffix(name: &str) -> String {
-    name.to_ascii_uppercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
+use crate::config::env_suffix;
 
 #[cfg(test)]
 mod tests {

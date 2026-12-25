@@ -472,10 +472,9 @@ pub fn split_oracle_script(script: &str) -> Vec<ScriptStatement> {
                         BlockFrame::SubprogramHeader { paren_depth: pd, .. }
                         | BlockFrame::CreateUnit { paren_depth: pd, .. },
                     ) = stack.last_mut()
+                        && *pd > 0
                     {
-                        if *pd > 0 {
-                            *pd -= 1;
-                        }
+                        *pd -= 1;
                     }
                 }
                 _ => {}
@@ -754,14 +753,14 @@ fn try_handle_sqlplus_directive(
             cursor += 1;
         }
 
-        if let Some(bs) = body_start {
-            if bs <= body_end {
-                let body = src[bs..body_end].trim().trim_end_matches(';').trim();
-                if !body.is_empty() {
-                    stmts.push(ScriptStatement {
-                        sql: format!("BEGIN {body}; END;"),
-                    });
-                }
+        if let Some(bs) = body_start
+            && bs <= body_end
+        {
+            let body = src[bs..body_end].trim().trim_end_matches(';').trim();
+            if !body.is_empty() {
+                stmts.push(ScriptStatement {
+                    sql: format!("BEGIN {body}; END;"),
+                });
             }
         }
         return Some(cursor);
@@ -889,22 +888,22 @@ fn classify_statement(
         return (StatementMode::WithClause, Vec::new());
     }
 
-    if first.eq_ignore_ascii_case("CREATE") {
-        if let Some(unit_kind) = detect_create_plsql_unit(tokens, idx + 1, src) {
-            match unit_kind {
-                CreateUnitKind::PlsqlBody => {
-                    return (
-                        StatementMode::Plsql,
-                        vec![BlockFrame::CreateUnit {
-                            is_compound_trigger: false,
-                            paren_depth: 0,
-                        }],
-                    );
-                }
-                CreateUnitKind::TypeSpec => {
-                    // `CREATE TYPE t AS OBJECT (...)` 无 BEGIN...END，但保留末尾分号/斜杠行为由 PlainSql 结束
-                    return (StatementMode::PlainSql, Vec::new());
-                }
+    if first.eq_ignore_ascii_case("CREATE")
+        && let Some(unit_kind) = detect_create_plsql_unit(tokens, idx + 1, src)
+    {
+        match unit_kind {
+            CreateUnitKind::PlsqlBody => {
+                return (
+                    StatementMode::Plsql,
+                    vec![BlockFrame::CreateUnit {
+                        is_compound_trigger: false,
+                        paren_depth: 0,
+                    }],
+                );
+            }
+            CreateUnitKind::TypeSpec => {
+                // `CREATE TYPE t AS OBJECT (...)` 无 BEGIN...END，但保留末尾分号/斜杠行为由 PlainSql 结束
+                return (StatementMode::PlainSql, Vec::new());
             }
         }
     }
@@ -1000,6 +999,7 @@ pub(crate) fn clean_sql_stmt(sql: &str) -> String {
 }
 
 /// 检查缓冲区里的 SQL 前缀是否是 PL/SQL 声明（跳过前导注释与 `<<label>>`）
+#[cfg(test)]
 pub(crate) fn is_plsql_prefix(sql: &str) -> bool {
     let tokens = tokenize(sql);
     let idx = skip_leading_labels(&tokens, 0);

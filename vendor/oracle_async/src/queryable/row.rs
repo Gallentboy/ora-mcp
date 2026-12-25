@@ -27,18 +27,22 @@ impl Row {
         Self { columns, values }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
+    #[inline]
     pub fn columns(&self) -> &[ColumnMeta] {
         &self.columns
     }
 
+    #[inline]
     pub fn values(&self) -> &[OracleValue] {
         &self.values
     }
@@ -60,6 +64,7 @@ impl Row {
         self.get(idx)
     }
 
+    #[inline]
     pub fn take_values(self) -> Vec<OracleValue> {
         self.values
     }

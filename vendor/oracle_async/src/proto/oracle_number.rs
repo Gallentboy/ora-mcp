@@ -2,12 +2,60 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 use crate::error::{Error, Result};
 
+#[inline]
 pub fn is_zero(b: &[u8]) -> bool {
     b.len() == 1 && b[0] == 128
 }
 
+#[inline]
 pub fn is_positive(b: &[u8]) -> bool {
     !b.is_empty() && (b[0] & 128) != 0
+}
+
+#[inline]
+fn push_two_digits(out: &mut String, v: i8) {
+    let n = v as u8;
+    out.push((b'0' + n / 10) as char);
+    out.push((b'0' + n % 10) as char);
+}
+
+#[inline]
+fn push_i8_digits(out: &mut String, v: i8) {
+    use std::fmt::Write as _;
+    if (0..100).contains(&v) {
+        let n = v as u8;
+        if n >= 10 {
+            out.push((b'0' + n / 10) as char);
+        }
+        out.push((b'0' + n % 10) as char);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+#[inline]
+fn decode_raw_digits(b: &[u8], positive: bool, out: &mut [i8]) -> usize {
+    if positive {
+        out[0] = (b[0] & 0x7F).wrapping_sub(65) as i8;
+        for (dst, &byte) in out[1..].iter_mut().zip(&b[1..]) {
+            *dst = byte.wrapping_sub(1) as i8;
+        }
+        b.len()
+    } else {
+        let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
+            b.len()
+        } else {
+            b.len().saturating_sub(1)
+        };
+        if actual_len == 0 {
+            return 0;
+        }
+        out[0] = (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8;
+        for (dst, &byte) in out[1..].iter_mut().zip(&b[1..actual_len]) {
+            *dst = (101u8.wrapping_sub(byte)) as i8;
+        }
+        actual_len
+    }
 }
 
 /// Convert Oracle internal NUMBER bytes into a standard ASCII numeric string.
@@ -26,25 +74,20 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     }
 
     let positive = is_positive(b);
-    let mut data = Vec::with_capacity(b.len());
-
-    if positive {
-        data.push((b[0] & 0x7F).wrapping_sub(65) as i8);
-        for &byte in &b[1..] {
-            data.push(byte.wrapping_sub(1) as i8);
-        }
+    let mut stack_data = [0i8; 22];
+    let mut heap_data: Vec<i8>;
+    let data: &[i8] = if b.len() <= stack_data.len() {
+        let len = decode_raw_digits(b, positive, &mut stack_data);
+        &stack_data[..len]
     } else {
-        let actual_len = if b.len() == 21 && *b.last().unwrap() != 102 {
-            b.len()
-        } else {
-            b.len().saturating_sub(1)
-        };
-        data.push((((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8);
-        for &byte in &b[1..actual_len] {
-            data.push((101u8.wrapping_sub(byte)) as i8);
-        }
-    }
+        heap_data = vec![0i8; b.len()];
+        let len = decode_raw_digits(b, positive, &mut heap_data);
+        &heap_data[..len]
+    };
 
+    if data.len() < 2 {
+        return Err(Error::Decode("truncated Oracle number bytes".into()));
+    }
     let mut exponent = data[0] as i32;
     let real_data_len = data.len() - 1;
     let k = exponent - (real_data_len as i32 - 1);
@@ -55,10 +98,14 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     }
 
     if k >= 0 {
-        result.push_str(&format!("{}", data[1]));
+        push_i8_digits(&mut result, data[1]);
         let mut b1 = 2;
         while b1 <= real_data_len {
-            result.push_str(&format!("{:02}", data[b1]));
+            if (0..100).contains(&data[b1]) {
+                push_two_digits(&mut result, data[b1]);
+            } else {
+                push_i8_digits(&mut result, data[b1]);
+            }
             b1 += 1;
             exponent -= 1;
         }
@@ -69,13 +116,17 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
     } else {
         let n = real_data_len as i32 + k;
         if n > 0 {
-            result.push_str(&format!("{}", data[1]));
+            push_i8_digits(&mut result, data[1]);
             if n == 1 {
                 result.push('.');
             }
             let mut b1 = 2;
             while b1 < real_data_len {
-                result.push_str(&format!("{:02}", data[b1]));
+                if (0..100).contains(&data[b1]) {
+                    push_two_digits(&mut result, data[b1]);
+                } else {
+                    push_i8_digits(&mut result, data[b1]);
+                }
                 if n == b1 as i32 {
                     result.push('.');
                 }
@@ -83,9 +134,11 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
             }
             if b1 <= real_data_len {
                 if data[b1] % 10 == 0 {
-                    result.push_str(&format!("{}", data[b1] / 10));
+                    push_i8_digits(&mut result, data[b1] / 10);
+                } else if (0..100).contains(&data[b1]) {
+                    push_two_digits(&mut result, data[b1]);
                 } else {
-                    result.push_str(&format!("{:02}", data[b1]));
+                    push_i8_digits(&mut result, data[b1]);
                 }
             }
         } else {
@@ -95,15 +148,21 @@ pub fn decode_number(b: &[u8]) -> Result<String> {
                 result.push_str("00");
                 padding += 1;
             }
-            for val in data.iter().take(real_data_len).skip(1) {
-                result.push_str(&format!("{:02}", val));
+            for &val in data.iter().take(real_data_len).skip(1) {
+                if (0..100).contains(&val) {
+                    push_two_digits(&mut result, val);
+                } else {
+                    push_i8_digits(&mut result, val);
+                }
             }
             if real_data_len >= 1 {
                 let last = data[real_data_len];
                 if last % 10 == 0 {
-                    result.push_str(&format!("{}", last / 10));
+                    push_i8_digits(&mut result, last / 10);
+                } else if (0..100).contains(&last) {
+                    push_two_digits(&mut result, last);
                 } else {
-                    result.push_str(&format!("{:02}", last));
+                    push_i8_digits(&mut result, last);
                 }
             }
         }
@@ -126,11 +185,194 @@ pub fn decode_number_to_f64(b: &[u8]) -> Result<f64> {
     s.parse::<f64>().map_err(|e| Error::Decode(format!("failed to parse f64 from '{s}': {e}")))
 }
 
-/// NUMBER 字节 → Decimal（同上，逐单元格热点）
+/// NUMBER 字节 → Decimal（零分配快路径 + 极端值回落字符串解析）
 #[inline]
 pub fn decode_number_to_decimal(b: &[u8]) -> Result<Decimal> {
+    if is_zero(b) {
+        return Ok(Decimal::ZERO);
+    }
+    if let Some(dec) = try_decode_number_to_decimal_fast(b) {
+        return Ok(dec);
+    }
     let s = decode_number(b)?;
     Decimal::from_str(&s).map_err(|e| Error::Decode(format!("failed to parse Decimal from '{s}': {e}")))
+}
+
+fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
+    if b.len() < 2 || b == [255, 101] || b == [0] {
+        return None;
+    }
+    let positive = is_positive(b);
+    let (exp, digits_slice): (i32, &[u8]) = if positive {
+        ((b[0] & 0x7F).wrapping_sub(65) as i8 as i32, &b[1..])
+    } else {
+        let actual_len = if b.len() == 21 && *b.last()? != 102 {
+            b.len()
+        } else {
+            b.len().saturating_sub(1)
+        };
+        if actual_len < 2 {
+            return None;
+        }
+        (
+            (((b[0] ^ 0xFF) & 0x7F).wrapping_sub(65)) as i8 as i32,
+            &b[1..actual_len],
+        )
+    };
+    if digits_slice.is_empty() {
+        return None;
+    }
+
+    let mut mantissa: i128 = 0;
+    for &byte in digits_slice {
+        let d = if positive {
+            byte.wrapping_sub(1)
+        } else {
+            101u8.wrapping_sub(byte)
+        };
+        if d >= 100 {
+            return None;
+        }
+        mantissa = mantissa.checked_mul(100)?.checked_add(d as i128)?;
+    }
+
+    // 数值 = mantissa * 100^(exp - (digits_slice.len() - 1))
+    const POW10: [i128; 29] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
+        100_000_000_000_000,
+        1_000_000_000_000_000,
+        10_000_000_000_000_000,
+        100_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        10_000_000_000_000_000_000,
+        100_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000,
+        100_000_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000_000,
+        100_000_000_000_000_000_000_000_000,
+        1_000_000_000_000_000_000_000_000_000,
+        10_000_000_000_000_000_000_000_000_000,
+    ];
+    let pow100 = exp - (digits_slice.len() as i32 - 1);
+    let mut scale = if pow100 >= 0 {
+        let zeros = pow100.checked_mul(2)?;
+        if zeros > 28 {
+            return None;
+        }
+        mantissa = mantissa.checked_mul(POW10[zeros as usize])?;
+        0u32
+    } else {
+        let s = (-pow100).checked_mul(2)?;
+        if s > 28 {
+            return None;
+        }
+        s as u32
+    };
+    if scale > 0 && mantissa <= u64::MAX as i128 {
+        let mut m = mantissa as u64;
+        while scale > 0 && m % 10 == 0 {
+            m /= 10;
+            scale -= 1;
+        }
+        mantissa = m as i128;
+    } else {
+        while scale > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
+    }
+
+    if !positive {
+        mantissa = mantissa.checked_neg()?;
+    }
+    Decimal::try_from_i128_with_scale(mantissa, scale).ok()
+}
+
+/// 栈缓冲版 Oracle NUMBER 编码（调用方传入长度至少 22 的缓冲，返回写入字节数）。
+fn encode_mantissa_into(
+    mantissa: &[u8],
+    mut exp: i32,
+    negative: bool,
+    out: &mut [u8; 22],
+) -> Option<usize> {
+    let mut m = mantissa;
+    // 去尾零
+    while m.len() > 1 && m[m.len() - 1] == b'0' {
+        m = &m[..m.len() - 1];
+    }
+    if m.is_empty() || m.iter().all(|&b| b == b'0') {
+        out[0] = 0x80;
+        return Some(1);
+    }
+    let prepend_zero = exp % 2 == 0;
+    let mantissa_len = m.len() + usize::from(prepend_zero);
+    let mut size = 1 + mantissa_len.div_ceil(2);
+    if negative && mantissa_len < 21 {
+        size += 1;
+    }
+    if size > out.len() {
+        return None;
+    }
+
+    let header_exp = {
+        if exp < 0 {
+            exp -= 1;
+        }
+        (exp / 2) + 1
+    };
+    let mut pos = 0usize;
+    out[pos] = if negative {
+        (header_exp + 64) as u8 ^ 0x7f
+    } else {
+        (header_exp + 64) as u8 | 0x80
+    };
+    pos += 1;
+
+    let digit_at = |idx: usize| -> u8 {
+        if prepend_zero {
+            if idx == 0 {
+                0
+            } else {
+                m[idx - 1] - b'0'
+            }
+        } else {
+            m[idx] - b'0'
+        }
+    };
+    let mut i = 0;
+    while i < mantissa_len {
+        let mut b = 10 * digit_at(i);
+        if i + 1 < mantissa_len {
+            b += digit_at(i + 1);
+        }
+        if negative {
+            b = 100 - b;
+        }
+        out[pos] = b + 1;
+        pos += 1;
+        i += 2;
+    }
+
+    if negative && mantissa_len < 21 {
+        out[pos] = 0x66;
+        pos += 1;
+    }
+    Some(pos)
 }
 
 /// Oracle NUMBER 编码核心——go-ora `(*Number).encode` 逐字节复刻。
@@ -141,62 +383,92 @@ pub fn decode_number_to_decimal(b: &[u8]) -> Result<Decimal> {
 /// base-100 位（负数取 100-b 补数）→ 首字节写指数（正 = exp/2+1|0x80、
 /// 负 = ^(exp/2+1+64)）→ 负数且位数 <21 时尾部补 0x66 终止标记。
 fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
-    let mut m: Vec<u8> = mantissa.bytes().collect();
-    // 去尾零
-    while m.len() > 1 && *m.last().unwrap() == b'0' {
-        m.pop();
+    let mut buf = [0u8; 22];
+    if let Some(len) = encode_mantissa_into(mantissa.as_bytes(), exp, negative, &mut buf) {
+        return buf[..len].to_vec();
+    }
+    let mut m = mantissa.as_bytes();
+    while m.len() > 1 && m[m.len() - 1] == b'0' {
+        m = &m[..m.len() - 1];
     }
     if m.is_empty() || m.iter().all(|&b| b == b'0') {
         return vec![0x80];
     }
-    if exp % 2 == 0 {
-        m.insert(0, b'0');
-    }
-    let mantissa_len = m.len();
+    let prepend_zero = exp % 2 == 0;
+    let mantissa_len = m.len() + usize::from(prepend_zero);
     let mut size = 1 + mantissa_len.div_ceil(2);
     if negative && mantissa_len < 21 {
         size += 1;
     }
-    let mut data = vec![0u8; size];
+    let mut data = Vec::with_capacity(size);
 
+    let header_exp = {
+        if exp < 0 {
+            exp -= 1;
+        }
+        (exp / 2) + 1
+    };
+    data.push(if negative {
+        (header_exp + 64) as u8 ^ 0x7f
+    } else {
+        (header_exp + 64) as u8 | 0x80
+    });
+
+    let digit_at = |idx: usize| -> u8 {
+        if prepend_zero {
+            if idx == 0 {
+                0
+            } else {
+                m[idx - 1] - b'0'
+            }
+        } else {
+            m[idx] - b'0'
+        }
+    };
     let mut i = 0;
     while i < mantissa_len {
-        let mut b = 10 * (m[i] - b'0');
-        if i < mantissa_len - 1 {
-            b += m[i + 1] - b'0';
+        let mut b = 10 * digit_at(i);
+        if i + 1 < mantissa_len {
+            b += digit_at(i + 1);
         }
         if negative {
             b = 100 - b;
         }
-        data[1 + i / 2] = b + 1;
+        data.push(b + 1);
         i += 2;
     }
 
     if negative && mantissa_len < 21 {
-        let last = data.len() - 1;
-        data[last] = 0x66;
+        data.push(0x66);
     }
-
-    if exp < 0 {
-        exp -= 1;
-    }
-    exp = (exp / 2) + 1;
-    data[0] = if negative {
-        (exp + 64) as u8 ^ 0x7f
-    } else {
-        (exp + 64) as u8 | 0x80
-    };
     data
+}
+
+/// 零分配 `i64` → Oracle NUMBER 栈缓冲编码（返回写入字节数，恒 ≤ 22）。
+#[inline]
+pub fn encode_i64_to_number_into(val: i64, out: &mut [u8; 22]) -> usize {
+    if val == 0 {
+        out[0] = 0x80;
+        return 1;
+    }
+    let mut n = val.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    while n > 0 {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let m = &digits[start..];
+    let exp = m.len() as i32 - 1;
+    encode_mantissa_into(m, exp, val < 0, out).unwrap_or(1)
 }
 
 /// i64 → Oracle NUMBER 字节（go-ora NewNumberFromInt64 → encode）
 pub fn encode_i64_to_number(val: i64) -> Vec<u8> {
-    if val == 0 {
-        return vec![0x80];
-    }
-    let s = val.unsigned_abs().to_string();
-    let exp = s.len() as i32 - 1;
-    encode_mantissa(&s, exp, val < 0)
+    let mut buf = [0u8; 22];
+    let len = encode_i64_to_number_into(val, &mut buf);
+    buf[..len].to_vec()
 }
 
 /// u64 → Oracle NUMBER 字节（go-ora NewNumberFromUint64）
@@ -368,5 +640,75 @@ mod encode_tests {
         assert_eq!(encode_i64_to_number(1), vec![193, 2]);
         assert_eq!(encode_i64_to_number(-1), vec![62, 100, 102]);
         assert_eq!(encode_i64_to_number(0), vec![128]);
+    }
+
+    #[test]
+    fn decode_number_stack_and_heap_equivalence() {
+        let mut long_pos_exp22 = vec![193 + 22]; // exponent 22, 22 base-100 digits -> trailing "00"
+        long_pos_exp22.extend(std::iter::repeat_n(12u8, 22)); // 23 bytes total -> hits heap fallback
+        let expected_exp22 = format!("{}00", "11".repeat(22));
+        assert_eq!(decode_number(&long_pos_exp22).unwrap(), expected_exp22);
+
+        let mut long_pos_exp21 = vec![193 + 21]; // exponent 21, 22 base-100 digits -> no trailing "00"
+        long_pos_exp21.extend(std::iter::repeat_n(12u8, 22));
+        assert_eq!(decode_number(&long_pos_exp21).unwrap(), "11".repeat(22));
+
+        // 21-byte negative without 102 sentinel (edge case in original code)
+        let mut neg21 = vec![62];
+        neg21.extend(std::iter::repeat_n(100u8, 20)); // last byte 100 != 102
+        let out = decode_number(&neg21).unwrap();
+        assert!(out.starts_with('-'));
+        assert_eq!(decode_number(&[255, 101]).unwrap(), "Infinity");
+        assert_eq!(decode_number(&[0]).unwrap(), "-Infinity");
+        assert_eq!(decode_number(&[128]).unwrap(), "0");
+    }
+
+    #[test]
+    fn decode_number_rejects_truncated_one_byte() {
+        assert!(decode_number(&[129]).is_err());
+        assert!(decode_number(&[1]).is_err());
+    }
+
+    #[test]
+    fn decode_number_to_decimal_fast_matches_legacy() {
+        let ints = [0i64, 1, -1, 42, -42, 12300, -12300, i64::MAX, i64::MIN];
+        for v in ints {
+            let bytes = encode_i64_to_number(v);
+            let fast = decode_number_to_decimal(&bytes).unwrap();
+            let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
+            assert_eq!(fast, legacy, "mismatch for int {v}");
+            assert_eq!(fast.to_string(), legacy.to_string(), "str mismatch for int {v}");
+        }
+        let decs = [
+            "0",
+            "0.1",
+            "-0.1",
+            "0.000123",
+            "-0.000123",
+            "1.5",
+            "-1.5",
+            "123.4",
+            "123.45",
+            "12345678901234567890.1",
+            "-12345678901234567890.1",
+            "-98765.4321",
+            "0.000000000000000000000000001",
+            "9999999999999999999999999999",
+            "-9999999999999999999999999999",
+        ];
+        for s in decs {
+            let d = Decimal::from_str(s).unwrap();
+            let bytes = encode_decimal_to_number(&d).unwrap();
+            let fast = decode_number_to_decimal(&bytes).unwrap();
+            let legacy = Decimal::from_str(&decode_number(&bytes).unwrap()).unwrap();
+            assert_eq!(fast, legacy, "mismatch for decimal {s}");
+            assert_eq!(
+                fast.to_string(),
+                legacy.to_string(),
+                "str mismatch for decimal {s}"
+            );
+        }
+        assert!(decode_number_to_decimal(&[129]).is_err());
+        assert!(decode_number_to_decimal(&[1]).is_err());
     }
 }

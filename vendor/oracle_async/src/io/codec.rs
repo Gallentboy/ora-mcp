@@ -1,4 +1,4 @@
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use log::trace;
 use tokio_util::codec::{Decoder, Encoder};
 use crate::error::{Error, Result};
@@ -56,7 +56,7 @@ impl Decoder for TnsCodec {
             return Ok(None);
         }
 
-        let packet_bytes = src.split_to(packet_len);
+        let mut packet_bytes = src.split_to(packet_len);
         let ptype = PacketType::try_from(packet_type_byte)?;
 
         trace!(
@@ -66,7 +66,8 @@ impl Decoder for TnsCodec {
 
         let header_len = if ptype == PacketType::Data { 10 } else { 8 };
         let payload = if packet_len > header_len {
-            BytesMut::from(&packet_bytes[header_len..])
+            packet_bytes.advance(header_len);
+            packet_bytes
         } else {
             BytesMut::new()
         };

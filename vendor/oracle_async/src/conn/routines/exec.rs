@@ -37,7 +37,7 @@ pub struct ExecRoutine<'a> {
     pub is_select: bool,
     pub prefetch_rows: u32,
     /// 绑定参数（空 = 无绑定，走原有内联路径）
-    pub params: Vec<super::bind::BindParam>,
+    pub params: std::borrow::Cow<'a, [super::bind::BindParam]>,
     /// 自动提交（DML/PLSQL 时置 exeOp 的 0x100 位，go-ora autoCommit）
     pub auto_commit: bool,
 }
@@ -48,7 +48,7 @@ impl<'a> ExecRoutine<'a> {
             sql,
             is_select,
             prefetch_rows,
-            params: Vec::new(),
+            params: std::borrow::Cow::Borrowed(&[]),
             auto_commit: false,
         }
     }
@@ -65,7 +65,23 @@ impl<'a> ExecRoutine<'a> {
             sql,
             is_select,
             prefetch_rows,
-            params,
+            params: std::borrow::Cow::Owned(params),
+            auto_commit: false,
+        }
+    }
+
+    /// 带借用绑定参数切片构造（零克隆路径）
+    pub fn with_params_ref(
+        sql: &'a str,
+        is_select: bool,
+        prefetch_rows: u32,
+        params: &'a [super::bind::BindParam],
+    ) -> Self {
+        Self {
+            sql,
+            is_select,
+            prefetch_rows,
+            params: std::borrow::Cow::Borrowed(params),
             auto_commit: false,
         }
     }
@@ -205,6 +221,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
 
         // Read response stream
         let mut columns: Vec<ColumnMeta> = Vec::new();
+        let mut cols_arc: Option<Arc<Vec<ColumnMeta>>> = None;
+        let mut cell_buf: Vec<u8> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         let mut has_more_rows = true;
         let mut bit_vector: Vec<bool> = Vec::new();
@@ -213,6 +231,10 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         // Msg 8 的前两个 int4 = 快照 SCN（LOB 预取轮的 al8i4[5]/[6] 需回放）
         let mut scn: [u64; 2] = [0; 2];
         // 出参（OUT/INOUT）回读值，下标与 params 对齐
+        let has_output_params = self
+            .params
+            .iter()
+            .any(|p| p.direction != super::bind::Direction::Input);
         let mut output_values: Vec<crate::queryable::OracleValue> =
             vec![crate::queryable::OracleValue::Null; self.params.len()];
 
@@ -224,6 +246,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                 16 => {
                     // 列描述（共享解析件；row_common 内为 ParameterInfo.load 移植）
                     columns = super::row_common::read_describe(conn).await?;
+                    cols_arc = None;
                     debug!("Describe returned {} columns: {:?}", columns.len(), columns.iter().map(|c| &c.name).collect::<Vec<_>>());
                     bit_vector = vec![true; columns.len()];
                     last_row = vec![crate::queryable::OracleValue::Null; columns.len()];
@@ -239,24 +262,19 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     // 行数据到达。有出参（OUT/INOUT）时本消息体是「出参值区」
                     // 而非行数据（go-ora case 7 的 containOutputPars 分支）：
                     // 按序读每个非 Input 参数的 CLR，再跟一个压缩 int2。
-                    if !self.params.is_empty()
-                        && self
-                            .params
-                            .iter()
-                            .any(|p| p.direction != super::bind::Direction::Input)
-                    {
+                    if has_output_params {
                         for (idx, p) in self.params.iter().enumerate() {
                             if p.direction == super::bind::Direction::Input {
                                 continue;
                             }
-                            let raw = conn.read_clr().await?;
-                            let value = match raw {
-                                Some(b) => super::row_common::decode_cell(
+                            let value = if conn.read_clr_into(&mut cell_buf).await? {
+                                super::row_common::decode_cell(
                                     &p.data_type.unwrap_or(crate::proto::TnsType::NChar),
-                                    &b,
+                                    &cell_buf,
                                     conn.server_charset as u32,
-                                ),
-                                None => crate::queryable::OracleValue::Null,
+                                )
+                            } else {
+                                crate::queryable::OracleValue::Null
                             };
                             output_values[idx] = value;
                             // 每个出参值后跟一个压缩 int2（go-ora
@@ -266,8 +284,15 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         continue;
                     }
                     // Row data row arrival
-                    let cols_arc = Arc::new(columns.clone());
-                    let row = super::row_common::read_row(conn, &cols_arc, &bit_vector, &mut last_row).await?;
+                    let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                    let row = super::row_common::read_row(
+                        conn,
+                        shared_cols,
+                        &bit_vector,
+                        &mut last_row,
+                        &mut cell_buf,
+                    )
+                    .await?;
                     rows.push(row);
                 }
                 8 => {
@@ -283,10 +308,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     let _ = conn.read_ci(2).await?;
                     let kv_count = conn.read_ci(2).await? as usize;
                     for _ in 0..kv_count {
-                        conn.ensure_in_buffer(1).await?;
-                        let _ = conn.read_dlc().await?; // key
-                        conn.ensure_in_buffer(1).await?;
-                        let _ = conn.read_dlc().await?; // value
+                        conn.skip_dlc().await?; // key
+                        conn.skip_dlc().await?; // value
                         let _ = conn.read_ci(4).await?; // flag/num
                     }
                     if conn.ttc_version >= 4 {
@@ -499,6 +522,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             conn.send_writer(w).await?;
 
             // 第二轮响应：行数据（LOB 已是 LONG 形态的内联 CLR）直至 Summary
+            cols_arc = None;
             rows.clear();
             has_more_rows = true;
             loop {
@@ -512,9 +536,15 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         bit_vector = super::row_common::read_bitvector(conn, columns.len()).await?;
                     }
                     7 => {
-                        let cols_arc = Arc::new(columns.clone());
-                        let row =
-                            super::row_common::read_row(conn, &cols_arc, &bit_vector, &mut last_row).await?;
+                        let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                        let row = super::row_common::read_row(
+                            conn,
+                            shared_cols,
+                            &bit_vector,
+                            &mut last_row,
+                            &mut cell_buf,
+                        )
+                        .await?;
                         rows.push(row);
                     }
                     8 => {
@@ -525,8 +555,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         let _ = conn.read_ci(2).await?;
                         let kv_count = conn.read_ci(2).await? as usize;
                         for _ in 0..kv_count {
-                            let _ = conn.read_dlc().await?;
-                            let _ = conn.read_dlc().await?;
+                            conn.skip_dlc().await?;
+                            conn.skip_dlc().await?;
                             let _ = conn.read_ci(4).await?;
                         }
                         if conn.ttc_version >= 4 {
@@ -567,7 +597,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         }
 
         Ok(ExecResponse {
-            columns: Arc::new(columns),
+            columns: cols_arc.unwrap_or_else(|| Arc::new(columns)),
             rows,
             rows_affected,
             cursor_id,

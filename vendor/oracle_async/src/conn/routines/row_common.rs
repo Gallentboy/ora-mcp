@@ -28,20 +28,38 @@ pub enum StmtType {
     Others,
 }
 
-/// go-ora refineSqlText：剥离块注释/**/、行注释--、引号内内容后取有效前缀
-fn refine_sql_text(text: &str) -> String {
+/// go-ora refineSqlText 的零分配前缀版：与原 refineSqlText 状态机逐字节等价，
+/// 但只收集前 `out.len()` 个非空白有效字节（跳过前导空白与注释），避免为大 SQL
+/// 分配整个 Vec<u8>。保留 `\` 绕过语义以与现有实现完全一致。
+fn refine_sql_prefix(text: &str, out: &mut [u8]) -> usize {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
     let mut in_single = false;
     let mut in_double = false;
     let mut block_comment = false;
     let mut line_comment = false;
+    let mut started = false;
+    let mut len = 0;
     let mut i = 0;
+
+    let mut push = |ch: u8| -> bool {
+        if !started {
+            if ch.is_ascii_whitespace() {
+                return false;
+            }
+            started = true;
+        }
+        if len < out.len() {
+            out[len] = ch;
+            len += 1;
+        }
+        len >= out.len()
+    };
+
     while i < bytes.len() {
         let ch = bytes[i];
         match ch {
             b'\\' => {
-                i += 1; // bypass next character
+                i += 1; // bypass next character（保持与原 refineSqlText 完全一致）
             }
             b'/' if !in_double && !in_single && !line_comment => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
@@ -67,35 +85,39 @@ fn refine_sql_text(text: &str) -> String {
             }
             b'\n' => {
                 line_comment = false;
-                out.push(ch); // go-ora 保留换行
+                if push(ch) {
+                    return len;
+                }
             }
             _ => {
-                if !block_comment && !line_comment && !in_single && !in_double {
-                    out.push(ch);
+                if !block_comment && !line_comment && !in_single && !in_double && push(ch) {
+                    return len;
                 }
             }
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    len
 }
 
-/// go-ora NewStmt 同式判定：剥前导 '(' 后按大写前缀分派
+/// go-ora NewStmt 同式判定：剥前导 '(' 后按大写前缀分派（零堆分配）
 pub fn detect_stmt_type(sql: &str) -> StmtType {
-    let mut refined = refine_sql_text(sql);
-    if refined.starts_with('(') {
-        refined.remove(0);
+    let mut buf = [0u8; 8];
+    let n = refine_sql_prefix(sql, &mut buf);
+    let mut s = &buf[..n];
+    if let Some(rest) = s.strip_prefix(b"(") {
+        s = rest;
     }
-    let u = refined.to_uppercase();
-    if u.starts_with("SELECT") || u.starts_with("WITH") {
+    let starts = |kw: &[u8]| s.len() >= kw.len() && s[..kw.len()].eq_ignore_ascii_case(kw);
+    if starts(b"SELECT") || starts(b"WITH") {
         StmtType::Select
-    } else if u.starts_with("INSERT")
-        || u.starts_with("MERGE")
-        || u.starts_with("UPDATE")
-        || u.starts_with("DELETE")
+    } else if starts(b"INSERT")
+        || starts(b"MERGE")
+        || starts(b"UPDATE")
+        || starts(b"DELETE")
     {
         StmtType::Dml
-    } else if u.starts_with("DECLARE") || u.starts_with("BEGIN") {
+    } else if starts(b"DECLARE") || starts(b"BEGIN") {
         StmtType::PlSql
     } else {
         StmtType::Others
@@ -195,7 +217,7 @@ pub async fn read_ref_cursor(conn: &mut Conn) -> Result<(Arc<Vec<ColumnMeta>>, u
             columns.push(read_column_meta(conn).await?);
         }
     }
-    let _ = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
     if conn.ttc_version >= 3 {
         let _ = conn.read_ci(4).await?;
         let _ = conn.read_ci(4).await?;
@@ -205,7 +227,7 @@ pub async fn read_ref_cursor(conn: &mut Conn) -> Result<(Arc<Vec<ColumnMeta>>, u
         let _ = conn.read_ci(4).await?;
     }
     if conn.ttc_version >= 5 {
-        let _ = conn.read_dlc().await?;
+        conn.skip_dlc().await?;
     }
     let cursor_id = conn.read_ci(4).await? as u16;
     if cursor_id == 0 {
@@ -280,7 +302,7 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
     let _max_len = conn.read_ci(4).await?;
     let _max_no_of_array = conn.read_ci(4).await?;
     let _cont_flag = conn.read_ci(4).await?; // TTC<10 压缩 int(4)
-    let _to_id = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
     let _version = conn.read_ci(2).await?;
     let _charset_id = conn.read_ci(2).await?;
     let _charset_form = conn.get_byte().await?;
@@ -290,8 +312,8 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
     let _v7_name_len = conn.get_byte().await?; // v7 名称长度（弃）
     let name_bytes = conn.read_dlc().await?.unwrap_or_default();
     let col_name = charset::decode(&name_bytes, conn.server_charset as u32);
-    let _schema = conn.read_dlc().await?;
-    let _type_name = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
+    conn.skip_dlc().await?;
     // TTC>=3：一个压缩 int(2)；TTC>=6：uds_flags 压缩 int(4)
     if conn.ttc_version >= 3 {
         let _ = conn.read_ci(2).await?;
@@ -352,19 +374,25 @@ pub async fn read_row_header(conn: &mut Conn, column_count: usize) -> Result<Vec
 
 /// Msg 21：列存在位图（true = 本行该列有数据）
 pub async fn read_bitvector(conn: &mut Conn, column_count: usize) -> Result<Vec<bool>> {
+    use bytes::Buf as _;
     conn.ensure_in_buffer(2).await?;
     let mut reader = TtcReader::new(&mut conn.in_buffer);
     let _cols_sent = reader.get_int(2, true, true)?;
     let bv_len = column_count.div_ceil(8);
-    let bv_bytes = reader.get_bytes(bv_len)?;
-    Ok((0..column_count)
-        .map(|i| bv_bytes[i / 8] & (1 << (i % 8)) != 0)
-        .collect())
+    if reader.remaining() < bv_len {
+        return Err(Error::Decode(format!(
+            "unexpected EOF: need {bv_len} bytes, have {}",
+            reader.remaining()
+        )));
+    }
+    let out = (0..column_count)
+        .map(|i| reader.buf[i / 8] & (1 << (i % 8)) != 0)
+        .collect();
+    reader.buf.advance(bv_len);
+    Ok(out)
 }
 
 /// 单元格 CLR 字节 → 强类型值（文本按列字符集解码：852=GBK 等）。
-/// 逐单元格调用，内联收益明确（与 engines 的单元格辅助同一口径）。
-#[inline]
 pub fn decode_cell(tns: &TnsType, b: &[u8], charset_id: u32) -> OracleValue {
     match tns {
         TnsType::Number => match decode_number_to_decimal(b) {
@@ -423,7 +451,11 @@ pub fn decode_cell(tns: &TnsType, b: &[u8], charset_id: u32) -> OracleValue {
 /// maxSize(comp4) + size(comp8) + chunkSize(comp4) + [CLOB：flag 字节 + 可选
 /// charsetId(comp2) + charsetForm 字节] + 内容 CLR + 定位符 CLR。
 /// maxSize==0 即 NULL。DBMS_METADATA.GET_DDL 等 CLOB 结果全走此形态。
-async fn read_lob_inline(conn: &mut Conn, clob: bool) -> Result<OracleValue> {
+async fn read_lob_inline(
+    conn: &mut Conn,
+    clob: bool,
+    cell_buf: &mut Vec<u8>,
+) -> Result<OracleValue> {
     let max_size = conn.read_ci(4).await? as usize;
     if max_size == 0 {
         return Ok(OracleValue::Null);
@@ -446,22 +478,35 @@ async fn read_lob_inline(conn: &mut Conn, clob: bool) -> Result<OracleValue> {
             };
         }
     }
-    let content = conn.read_clr().await?;
-    let _locator = conn.read_clr().await?; // 定位符（临时 LOB 由服务端回收）
-    Ok(match content {
-        Some(b) if clob => OracleValue::Text(charset::decode(&b, csid)),
-        Some(b) => OracleValue::Binary(b),
-        None => OracleValue::Null,
-    })
+    let val = if clob {
+        let has_content = conn.read_clr_into(cell_buf).await?;
+        let v = if has_content {
+            OracleValue::Text(charset::decode(cell_buf, csid))
+        } else {
+            OracleValue::Null
+        };
+        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        v
+    } else {
+        let content = conn.read_clr().await?;
+        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        match content {
+            Some(b) => OracleValue::Binary(b),
+            None => OracleValue::Null,
+        }
+    };
+    Ok(val)
 }
 
 /// 读一行（Msg 7 体）：按位图逐列分派（LOB 列走内联形态，其余 CLR）；
 /// 位图为 false 的列复用 last_row 中的历史值（Oracle 传输去重 RLE 压缩特性）。
+/// 位图缺省视为全存在。调用方传入复用缓冲 `cell_buf` 避免逐行堆分配。
 pub async fn read_row(
     conn: &mut Conn,
     columns: &Arc<Vec<ColumnMeta>>,
     bit_vector: &[bool],
     last_row: &mut [OracleValue],
+    cell_buf: &mut Vec<u8>,
 ) -> Result<crate::queryable::Row> {
     let mut row_values = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
@@ -473,12 +518,15 @@ pub async fn read_row(
             continue;
         }
         let val = match col.data_type {
-            TnsType::Clob => read_lob_inline(conn, true).await?,
-            TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false).await?,
-            _ => match conn.read_clr().await? {
-                None => OracleValue::Null,
-                Some(b) => decode_cell(&col.data_type, &b, col.charset_id),
-            },
+            TnsType::Clob => read_lob_inline(conn, true, cell_buf).await?,
+            TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false, cell_buf).await?,
+            _ => {
+                if conn.read_clr_into(cell_buf).await? {
+                    decode_cell(&col.data_type, cell_buf, col.charset_id)
+                } else {
+                    OracleValue::Null
+                }
+            }
         };
         // LONG 族（8/24/94）单元格后跟两个压缩 int4（go-ora case 7 尾段）
         if matches!(
@@ -495,4 +543,111 @@ pub async fn read_row(
     }
     trace!("row decoded: {} cell(s)", row_values.len());
     Ok(crate::queryable::Row::new(columns.clone(), row_values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_refine_sql_text(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut block_comment = false;
+        let mut line_comment = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i];
+            match ch {
+                b'\\' => i += 1,
+                b'/' if !in_double && !in_single && !line_comment => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        block_comment = true;
+                        i += 1;
+                    }
+                }
+                b'*' if !in_double && !in_single && !line_comment => {
+                    if block_comment && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        block_comment = false;
+                        i += 1;
+                    }
+                }
+                b'\'' if !block_comment && !line_comment && !in_double => in_single = !in_single,
+                b'"' if !block_comment && !line_comment && !in_single => in_double = !in_double,
+                b'-' if !block_comment
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'-'
+                    && !in_single
+                    && !in_double =>
+                {
+                    line_comment = true;
+                    i += 1;
+                }
+                b'\n' => {
+                    line_comment = false;
+                    out.push(ch);
+                }
+                _ => {
+                    if !block_comment && !line_comment && !in_single && !in_double {
+                        out.push(ch);
+                    }
+                }
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).trim().to_string()
+    }
+
+    fn legacy_detect_stmt_type(sql: &str) -> StmtType {
+        let mut refined = legacy_refine_sql_text(sql);
+        if refined.starts_with('(') {
+            refined.remove(0);
+        }
+        let u = refined.to_uppercase();
+        if u.starts_with("SELECT") || u.starts_with("WITH") {
+            StmtType::Select
+        } else if u.starts_with("INSERT")
+            || u.starts_with("MERGE")
+            || u.starts_with("UPDATE")
+            || u.starts_with("DELETE")
+        {
+            StmtType::Dml
+        } else if u.starts_with("DECLARE") || u.starts_with("BEGIN") {
+            StmtType::PlSql
+        } else {
+            StmtType::Others
+        }
+    }
+
+    #[test]
+    fn detect_stmt_type_matches_legacy() {
+        let big_insert = format!("INSERT INTO t VALUES ('{}')", "x".repeat(4096));
+        let cases = [
+            "",
+            "   \t\n  ",
+            "SELECT 1 FROM dual",
+            "  (select * from emp)",
+            "/* hint */ WITH cte AS (SELECT 1 FROM dual) SELECT * FROM cte",
+            "-- line comment\n\n  -- second\nSeLeCt 1 FROM dual",
+            "INSERT INTO t VALUES (1)",
+            "update t set a = 1",
+            "DELETE FROM t",
+            "MERGE INTO t USING s ON (1=1) WHEN MATCHED THEN DELETE",
+            "DECLARE x NUMBER; BEGIN NULL; END;",
+            "  BEGIN NULL; END;",
+            "CREATE TABLE t (id NUMBER)",
+            "ALTER TABLE t ADD c NUMBER",
+            "SELECT 'C:\\' FROM dual",
+            "/* comment with SELECT */ UPDATE t SET x = 1",
+            big_insert.as_str(),
+        ];
+        for sql in cases {
+            assert_eq!(
+                detect_stmt_type(sql),
+                legacy_detect_stmt_type(sql),
+                "mismatch for sql: {sql:?}"
+            );
+        }
+    }
 }

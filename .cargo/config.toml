@@ -1,4 +1,24 @@
-# 本机 CPU 指令集优化（AVX/NEON 等）。
-# 注意：产物不可移植，只能在同代 CPU 的机器上运行；跨机器分发时去掉本文件或改用 -C target-cpu=x86-64-v2 之类的基线。
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# 本机构建优化 + 路径脱敏（对齐 livebos-mcp/.cargo/config.toml）。
+#
+# 1) target-cpu=apple-m1：Apple Silicon 原生指令集优化。
+#    注意：产物不可移植到其它 CPU 架构；CI/Release 流程会删除本文件，
+#    跨机器分发请改用 -C target-cpu=x86-64-v2 之类的基线。
+# 2) --remap-path-prefix：把编译期绝对路径（用户名、仓库路径、cargo registry 路径）
+#    折叠成短前缀，避免本机目录结构泄漏到二进制与 panic 定位信息中。
+#
+# 规则顺序很重要：rustc 的重映射是「后匹配者优先」，即最后一条命中的规则生效。
+# 因此这里按「通用 → 特殊」排列，保证更精确的映射能覆盖通用映射：
+#     /Users/zhangyue/                     -> ~/      （用户目录下其它路径）
+#     /Users/zhangyue/.cargo/registry/src -> cargo/  （三方依赖源码路径）
+#     /Users/zhangyue/github/sqlcl        -> src/    （本仓库源码路径）
+#
+# 只作用于 aarch64-apple-darwin：其余目标（x86_64 / Linux / Windows）不受影响，
+# 交叉编译时也不会被 apple-m1 的指令集要求卡住。
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "target-cpu=apple-m1",
+    "--remap-path-prefix=/Users/zhangyue/=/~/",
+    "--remap-path-prefix=/Users/zhangyue/.cargo/registry/src/=cargo/",
+    "--remap-path-prefix=/Users/zhangyue/github/sqlcl/=src/",
+]

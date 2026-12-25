@@ -4,9 +4,11 @@
 //! - 会话：tokio RwLock，单活跃会话语义（connect 切换数据源）
 //! - Db 是 deadpool 池的廉价 Clone 包装：并发工具调用各借各的连接
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use tokio::sync::RwLock;
 
 use crate::config::{BookLock, ConnectionBook, ConnectionDef, ConnectionSummary};
@@ -16,7 +18,6 @@ use crate::error::DbError;
 /// add_connection 的落盘结果（server 层透传给 LLM）。
 pub struct AddOutcome {
     pub saved: bool,
-    pub saved_to: Option<std::path::PathBuf>,
     pub save_error: Option<String>,
 }
 
@@ -28,26 +29,53 @@ pub struct Session {
     pub banner: String,
 }
 
+/// `sessions_list` 返回的会话摘要。
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveSessionSummary {
+    pub connection_name: String,
+    pub is_active: bool,
+    pub in_transaction: bool,
+    pub connected_since: String,
+    pub database_banner: String,
+    pub pool: crate::db::PoolStats,
+}
+
+#[derive(Default)]
+struct SessionManager {
+    active: Option<String>,
+    sessions: BTreeMap<String, Session>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     book: Arc<std::sync::RwLock<ConnectionBook>>,
-    session: Arc<RwLock<Option<Session>>>,
+    sessions: Arc<RwLock<SessionManager>>,
+    read_only: bool,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(book: ConnectionBook) -> Self {
+        Self::new_with_mode(book, false)
+    }
+
+    pub fn new_with_mode(book: ConnectionBook, read_only: bool) -> Self {
         Self {
             book: Arc::new(std::sync::RwLock::new(book)),
-            session: Arc::new(RwLock::new(None)),
+            sessions: Arc::new(RwLock::new(SessionManager::default())),
+            read_only,
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn list_connections(&self, filter: Option<&str>) -> Vec<ConnectionSummary> {
         self.book.read().unwrap_or_else(|e| e.into_inner()).list(filter)
     }
 
-    #[inline]
     pub fn get_connection(&self, name: &str) -> Option<(String, ConnectionDef)> {
         let book = self.book.read().unwrap_or_else(|e| e.into_inner());
         book.get(name)
@@ -72,16 +100,16 @@ impl AppState {
         let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
 
         // 锁内重读磁盘最新视图：避免基于启动时的旧快照覆盖掉其他进程新增的连接
-        if let Some(path) = book.path.clone() {
-            if path.is_file() {
-                match ConnectionBook::read_from(&path) {
-                    Ok(mut fresh) => {
-                        fresh.path = Some(path);
-                        *book = fresh;
-                    }
-                    Err(e) => {
-                        tracing::warn!("reload connections before add failed: {e}; 基于内存视图继续")
-                    }
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before add failed: {e}; 基于内存视图继续")
                 }
             }
         }
@@ -116,130 +144,226 @@ impl AppState {
         }
 
         // 保存也在锁内：查重/插入/落盘对其他进程原子可见
-        let (saved, saved_to, save_error) = match book.save() {
-            Ok(p) => (true, Some(p), None),
+        let (saved, save_error) = match book.save() {
+            Ok(_) => (true, None),
             Err(e) => {
                 tracing::error!("persist connection `{name}` failed: {e}");
-                (false, None, Some(e))
+                (false, Some(e))
             }
         };
         drop(lock);
         Ok(AddOutcome {
             saved,
-            saved_to,
             save_error,
         })
     }
 
-    /// 原子移除已保存连接并持久化到磁盘；若名称不存在返回 Err。
-    pub fn remove_connection(&self, name: &str) -> Result<AddOutcome, String> {
+    /// 删除已存连接（文件锁内重读 → 删除 → 落盘）。
+    pub fn try_remove_connection(&self, name: &str) -> Result<AddOutcome, String> {
         let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
         let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
 
-        if let Some(path) = book.path.clone() {
-            if path.is_file() {
-                match ConnectionBook::read_from(&path) {
-                    Ok(mut fresh) => {
-                        fresh.path = Some(path);
-                        *book = fresh;
-                    }
-                    Err(e) => {
-                        tracing::warn!("reload connections before remove failed: {e}; 基于内存视图继续")
-                    }
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before remove failed: {e}; 基于内存视图继续")
                 }
             }
         }
 
-        if book.remove(name).is_none() {
+        if !book.remove(name) {
             return Err(format!(
                 "connection `{name}` not found; call `connections_list` to see available ones"
             ));
         }
 
-        let (saved, saved_to, save_error) = match book.save() {
-            Ok(p) => (true, Some(p), None),
+        let (saved, save_error) = match book.save() {
+            Ok(_) => (true, None),
             Err(e) => {
-                tracing::error!("persist connection removal `{name}` failed: {e}");
-                (false, None, Some(e))
+                tracing::error!("persist removal of `{name}` failed: {e}");
+                (false, Some(e))
             }
         };
         drop(lock);
         Ok(AddOutcome {
             saved,
-            saved_to,
             save_error,
         })
     }
 
-    /// 若当前活动会话正是指定名称的连接，则取出并清空它（供移除连接时同步断开）。
-    pub async fn take_session_if_named(&self, name: &str) -> Option<Session> {
-        let mut guard = self.session.write().await;
-        if guard.as_ref().is_some_and(|s| s.name == name) {
-            guard.take()
+    /// 更新已存连接（文件锁内重读 → 校验存在与目标查重 → 更新 → 落盘）。
+    pub fn try_update_connection(
+        &self,
+        name: &str,
+        def: ConnectionDef,
+    ) -> Result<AddOutcome, String> {
+        let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
+        let lock = book.path.as_ref().and_then(|p| BookLock::acquire_exclusive(p));
+
+        if let Some(path) = book.path.clone()
+            && path.is_file()
+        {
+            match ConnectionBook::read_from(&path) {
+                Ok(mut fresh) => {
+                    fresh.path = Some(path);
+                    *book = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!("reload connections before update failed: {e}; 基于内存视图继续")
+                }
+            }
+        }
+
+        if !book.entries().contains_key(name) {
+            return Err(format!(
+                "connection `{name}` not found; call `connections_list` or `add_connection`"
+            ));
+        }
+
+        let new_key = crate::db::target_key(&def.user, &def.dsn).map_err(|e| e.to_string())?;
+        for (existing_name, existing) in book.entries() {
+            if existing_name == name {
+                continue;
+            }
+            if let Ok(key) = crate::db::target_key(&existing.user, &existing.dsn)
+                && key == new_key
+            {
+                return Err(format!(
+                    "another connection `{existing_name}` already targets the same \
+                     database (user/host/port/service)"
+                ));
+            }
+        }
+
+        book.update(name, def);
+
+        let (saved, save_error) = match book.save() {
+            Ok(_) => (true, None),
+            Err(e) => {
+                tracing::error!("persist update of `{name}` failed: {e}");
+                (false, Some(e))
+            }
+        };
+        drop(lock);
+        Ok(AddOutcome {
+            saved,
+            save_error,
+        })
+    }
+
+    /// 幂等复用检查：若目标连接已在多会话表中打开且 ping 健康，将其设为活跃会话并直接复用。
+    /// 锁内仅克隆廉价的 `Db`（内部 `Arc`）与 `banner`，网络 IO 在锁外执行，避免阻塞写锁。
+    pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {
+        let (db, banner) = {
+            let guard = self.sessions.read().await;
+            let session = guard.sessions.get(name)?;
+            (session.db.clone(), session.banner.clone())
+        };
+        if db.ping().await.is_err() {
+            return None;
+        }
+        let info = db.session_info().await.ok()?;
+        let mut mgr = self.sessions.write().await;
+        if mgr.sessions.contains_key(name) {
+            mgr.active = Some(name.to_string());
+            Some((banner, info))
         } else {
             None
         }
     }
 
-    /// 幂等复用检查：如果当前会话已经连着目标库，且连接池测活（ping）依然健康，
-    /// 直接复用已有连接池，无需销毁重建和重新走 TCP 认证握手。
-    pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {
-        let guard = self.session.read().await;
-        if let Some(session) = guard.as_ref() {
-            if session.name == name && session.db.ping().await.is_ok() {
-                if let Ok(info) = session.db.session_info().await {
-                    return Some((session.banner.clone(), info));
-                }
-            }
-        }
-        None
-    }
-
-    /// 取当前会话的只读句柄；未连接返回 NotConnected。
+    /// 取当前活跃会话的只读句柄；未连接返回 NotConnected。
     pub async fn session(&self) -> Result<SessionRef<'_>, DbError> {
-        let guard = self.session.read().await;
-        if guard.is_none() {
+        let guard = self.sessions.read().await;
+        let Some(active_name) = guard.active.clone() else {
+            return Err(DbError::NotConnected);
+        };
+        if !guard.sessions.contains_key(&active_name) {
             return Err(DbError::NotConnected);
         }
-        Ok(SessionRef { _guard: guard })
+        Ok(SessionRef {
+            _guard: guard,
+            active_name,
+        })
     }
 
-    /// 建立会话（替换已有会话，旧池先关闭）。
+    /// 建立会话并设为活跃（仅替换同名旧池，其余已打开会话保持存活）。
     pub async fn set_session(&self, name: &str, db: Db, banner: String) {
-        let old = self.session.write().await.replace(Session {
-            name: name.to_string(),
-            connected_at: Utc::now(),
-            db,
-            banner,
-        });
+        let old = {
+            let mut mgr = self.sessions.write().await;
+            mgr.active = Some(name.to_string());
+            mgr.sessions.insert(
+                name.to_string(),
+                Session {
+                    name: name.to_string(),
+                    connected_at: Utc::now(),
+                    db,
+                    banner,
+                },
+            )
+        };
         if let Some(old) = old {
             old.db.close();
         }
     }
 
-    /// 关闭并取走当前会话，返回其名称（用于结果汇报）。
-    #[inline(always)]
+    /// 关闭并取走当前活跃会话；若仍有其他打开会话，则自动切换活跃指针到第一个剩余会话。
     pub async fn take_session(&self) -> Option<Session> {
-        self.session.write().await.take()
+        let mut mgr = self.sessions.write().await;
+        let active = mgr.active.take()?;
+        let removed = mgr.sessions.remove(&active);
+        mgr.active = mgr.sessions.keys().next().cloned();
+        removed
+    }
+
+    /// 关闭并取走指定名称的会话；若移除的正好是当前活跃会话，则切换到第一个剩余会话。
+    pub async fn take_session_by_name(&self, name: &str) -> Option<Session> {
+        let mut mgr = self.sessions.write().await;
+        let removed = mgr.sessions.remove(name)?;
+        if mgr.active.as_deref() == Some(name) {
+            mgr.active = mgr.sessions.keys().next().cloned();
+        }
+        Some(removed)
+    }
+
+    /// 列出全部已打开的会话（按连接名有序）。
+    pub async fn list_active_sessions(&self) -> Vec<ActiveSessionSummary> {
+        let guard = self.sessions.read().await;
+        let mut out = Vec::with_capacity(guard.sessions.len());
+        for (name, s) in &guard.sessions {
+            out.push(ActiveSessionSummary {
+                connection_name: name.clone(),
+                is_active: guard.active.as_deref() == Some(name.as_str()),
+                in_transaction: s.db.in_tx(),
+                connected_since: s.connected_at.to_rfc3339(),
+                database_banner: s.banner.clone(),
+                pool: s.db.pool_stats(),
+            });
+        }
+        out
     }
 }
 
 /// 会话只读借用守卫：持有 RwLock 读锁期间可安全并发查询。
 pub struct SessionRef<'a> {
-    _guard: tokio::sync::RwLockReadGuard<'a, Option<Session>>,
+    _guard: tokio::sync::RwLockReadGuard<'a, SessionManager>,
+    active_name: String,
 }
 
 impl SessionRef<'_> {
     #[inline]
     pub fn name(&self) -> &str {
-        match self._guard.as_ref() {
-            Some(s) => &s.name,
-            None => "",
-        }
+        &self.active_name
     }
 
     pub fn db(&self) -> &Db {
-        match self._guard.as_ref() {
+        match self._guard.sessions.get(&self.active_name) {
             Some(s) => &s.db,
             None => unreachable!("SessionRef 只在会话存在时构造"),
         }

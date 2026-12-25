@@ -147,32 +147,44 @@ pub fn decode_vector(value: &[u8]) -> Option<String> {
         i += 8.min(rem);
     }
 
-    let mut parts: Vec<String> = Vec::with_capacity(count);
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(count.saturating_mul(6).saturating_add(2));
+    out.push('[');
     match format {
         2 => {
-            for _ in 0..count {
+            for idx in 0..count {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
                 let e = decode_binary_float(read(&mut i, 4)?)?;
-                parts.push(format!("{e}"));
+                let _ = write!(out, "{e}");
             }
         }
         3 => {
-            for _ in 0..count {
+            for idx in 0..count {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
                 let e = decode_binary_double(read(&mut i, 8)?)?;
-                parts.push(format!("{e}"));
+                let _ = write!(out, "{e}");
             }
         }
         4 => {
-            for _ in 0..count {
-                parts.push(format!("{}", read(&mut i, 1)?[0]));
+            for idx in 0..count {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}", read(&mut i, 1)?[0]);
             }
         }
         _ => return None,
     }
-    Some(format!("[{}]", parts.join(", ")))
+    out.push(']');
+    Some(out)
 }
 
 /// UROWID 的字节 → 十六进制展示（go-ora urowid 直接透传字节）
-#[inline(always)]
+#[inline]
 pub fn decode_urowid_hex(val: &[u8]) -> String {
     hex::encode_upper(val)
 }
@@ -258,5 +270,29 @@ mod tests {
             v.extend_from_slice(&b);
         }
         assert_eq!(decode_vector(&v).unwrap(), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn vector_edge_cases_and_all_formats() {
+        assert_eq!(decode_vector(&[]).unwrap(), "[]");
+
+        // count = 0 (float32)
+        let v_empty = [219, 0, 0, 1, 2, 0];
+        assert_eq!(decode_vector(&v_empty).unwrap(), "[]");
+
+        // int8 format (format=4), flag=1 -> 1-byte count
+        let v_i8 = [219, 0, 0, 1, 4, 3, 7, 42, 255];
+        assert_eq!(decode_vector(&v_i8).unwrap(), "[7, 42, 255]");
+
+        // float64 format (format=3), single element 2.5
+        let mut v_f64 = vec![219, 0, 0, 1, 3, 1];
+        let mut b = 2.5f64.to_bits().to_be_bytes();
+        b[0] |= 128;
+        v_f64.extend_from_slice(&b);
+        assert_eq!(decode_vector(&v_f64).unwrap(), "[2.5]");
+
+        // unsupported format -> None
+        let v_bad = [219, 0, 0, 1, 9, 0];
+        assert_eq!(decode_vector(&v_bad), None);
     }
 }

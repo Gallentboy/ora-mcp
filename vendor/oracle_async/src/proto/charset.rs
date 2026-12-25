@@ -36,25 +36,35 @@ pub fn decode(bytes: &[u8], charset_id: u32) -> String {
             cow.into_owned()
         }
         // US7ASCII 与未知单字节集：ASCII 透通 + 非法字节替换
-        _ => bytes.iter().map(|&b| {
-            if b.is_ascii() { b as char } else { '\u{FFFD}' }
-        }).collect(),
+        _ if bytes.is_ascii() => String::from_utf8_lossy(bytes).into_owned(),
+        _ => bytes
+            .iter()
+            .map(|&b| if b.is_ascii() { b as char } else { '\u{FFFD}' })
+            .collect(),
     }
 }
 
 /// Rust String 按 Oracle 字符集 ID 编码为字节流（ASCII 恒无损；
 /// GBK 编码失败字符替换为 '?'，与 go-ora eReplace 口径一致）
-pub fn encode(text: &str, charset_id: u32) -> Vec<u8> {
+pub fn encode(text: &str, charset_id: u32) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
     match charset_id {
-        870..=873 => text.as_bytes().to_vec(),
+        870..=873 => Cow::Borrowed(text.as_bytes()),
         2000 => {
-            let (cow, _, _) = UTF_16BE.encode(text);
-            cow.into_owned()
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            Cow::Owned(out)
         }
         2002 => {
-            let (cow, _, _) = UTF_16LE.encode(text);
-            cow.into_owned()
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Cow::Owned(out)
         }
+        _ if text.is_ascii() => Cow::Borrowed(text.as_bytes()),
         852 => {
             // 逐字符 GBK 编码：不可表示字符替换 '?'（eReplace 口径）。
             // 不能整串 GBK.encode（会注入 HTML 数字引用），也不能
@@ -77,9 +87,13 @@ pub fn encode(text: &str, charset_id: u32) -> Vec<u8> {
                     _ => out.push(b'?'),
                 }
             }
-            out
+            Cow::Owned(out)
         }
-        _ => text.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect(),
+        _ => Cow::Owned(
+            text.chars()
+                .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+                .collect(),
+        ),
     }
 }
 
@@ -105,13 +119,28 @@ mod tests {
     #[test]
     fn ascii_always_safe() {
         assert_eq!(decode(b"SELECT 1", 852), "SELECT 1");
-        assert_eq!(encode("ABC", 852), b"ABC");
+        assert_eq!(encode("ABC", 852).as_ref(), b"ABC");
+    }
+
+    #[test]
+    fn encode_borrows_utf8_and_ascii() {
+        use std::borrow::Cow;
+        assert!(matches!(encode("SELECT 1", 852), Cow::Borrowed(b"SELECT 1")));
+        assert!(matches!(
+            encode("hello 中文", 871),
+            Cow::Borrowed(s) if s == "hello 中文".as_bytes()
+        ));
+        assert!(matches!(encode("中文", 852), Cow::Owned(_)));
+        assert_eq!(encode("A", 2000).as_ref(), &[0x00, 0x41]);
+        assert_eq!(encode("A", 2002).as_ref(), &[0x41, 0x00]);
+        assert_eq!(encode("中文", 2000).as_ref(), &[0x4E, 0x2D, 0x65, 0x87]);
+        assert_eq!(encode("中文", 2002).as_ref(), &[0x2D, 0x4E, 0x87, 0x65]);
     }
 
     #[test]
     fn gbk_unencodable_replaced_with_question() {
         // emoji 不在 GBK：替换 '?'（不注入 HTML 数字引用、不出 4 字节序列）
-        assert_eq!(encode("a\u{1F600}b", 852), b"a?b");
+        assert_eq!(encode("a\u{1F600}b", 852).as_ref(), b"a?b");
     }
 
     #[test]

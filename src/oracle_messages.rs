@@ -40,6 +40,7 @@ pub struct OracleMessage<'a> {
 }
 
 /// 取索引第 `i` 条记录：(code, offset, len)；越界返回 None
+#[inline]
 fn idx_record(i: usize) -> Option<(u16, u32, u32)> {
     let start = i.checked_mul(IDX_ENTRY)?;
     let rec = INDEX.get(start..start.checked_add(IDX_ENTRY)?)?;
@@ -84,6 +85,7 @@ pub fn lookup(code: u16) -> Option<OracleMessage<'static>> {
 }
 
 /// 从索引第 `i` 条取出一条记录并切分 blob
+#[inline]
 fn slice_entry(i: usize) -> Option<OracleMessage<'static>> {
     let (_, off, len) = idx_record(i)?;
     let off = off as usize;

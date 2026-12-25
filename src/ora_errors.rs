@@ -20,14 +20,14 @@ pub(crate) struct OracleErrorText {
 /// 查错误码的中文解释：全量表 → 精简表 → None。
 #[inline]
 pub(crate) fn oracle_error_text(code: i32) -> Option<OracleErrorText> {
-    if let Ok(small) = u16::try_from(code) {
-        if let Some(m) = oracle_messages::lookup(small) {
-            return Some(OracleErrorText {
-                message: m.message,
-                cause: m.cause,
-                action: m.action,
-            });
-        }
+    if let Ok(small) = u16::try_from(code)
+        && let Some(m) = oracle_messages::lookup(small)
+    {
+        return Some(OracleErrorText {
+            message: m.message,
+            cause: m.cause,
+            action: m.action,
+        });
     }
     oracle_ora_hint(code).map(|hint| OracleErrorText {
         message: hint,
@@ -39,8 +39,12 @@ pub(crate) fn oracle_error_text(code: i32) -> Option<OracleErrorText> {
 /// 把中文解释组装成结构化多行：消息（占位符已替换实参）/ 原因 / 处理建议 /
 /// 残余实参（占位符耗尽后剩下的 arguments，仍具定位价值）。
 fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> String {
-    let (message, rest) = substitute_placeholders(text.message, args);
-    let mut out = format!("ORA-{code:05}：{message}");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(
+        16 + text.message.len() + text.cause.len() + text.action.len() + args.len() * 8,
+    );
+    let _ = write!(out, "ORA-{code:05}：");
+    let rest = write_substituted_placeholders(&mut out, text.message, args);
     if !text.cause.is_empty() {
         out.push_str("\n原因：");
         out.push_str(text.cause);
@@ -50,35 +54,55 @@ fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> Stri
         out.push_str(text.action);
     }
     if !rest.is_empty() {
-        out.push_str(&format!("（其余参数：{}）", rest.join("、")));
+        out.push_str("（其余参数：");
+        for (i, arg) in rest.iter().enumerate() {
+            if i > 0 {
+                out.push('、');
+            }
+            out.push_str(arg);
+        }
+        let _ = write!(out, "）");
     }
     out
 }
 
-/// 把译文里的占位符替换为服务器实参。
+/// 把译文里的占位符替换为服务器实参并直接写入 `out`，返回未被消费的残余实参切片。
 ///
 /// 数据源的机器翻译把 Oracle 原文的 `%s` 写成了字面 "string"
 ///（6274 条，如 ORA-00001 `违反了唯一约束 (string.string)`）；而服务器的
 /// arguments 数组恰好按占位符出现顺序传回实参——按洞逐个填入即可还原
 /// 真实消息（如 `(AP_FAP.TAP_PK)`）。洞多于实参时剩余洞保留 "string" 原样
 ///（说明服务器没传全）；实参多于洞时剩余实参由调用方追加，不丢信息。
-fn substitute_placeholders(message: &str, args: &[String]) -> (String, Vec<String>) {
-    let mut rest = args.iter();
-    let mut out = String::with_capacity(message.len());
-    let mut parts = message.split("string");
-    if let Some(first) = parts.next() {
-        out.push_str(first);
+fn write_substituted_placeholders<'a>(
+    out: &mut String,
+    message: &str,
+    args: &'a [String],
+) -> &'a [String] {
+    if args.is_empty() {
+        out.push_str(message);
+        return args;
     }
-    for part in parts {
-        match rest.next() {
-            Some(arg) => out.push_str(arg),
+    let Some(first_pos) = message.find("string") else {
+        out.push_str(message);
+        return args;
+    };
+    out.push_str(&message[..first_pos]);
+    let mut rem = &message[first_pos..];
+    let mut used = 0;
+    while let Some(pos) = rem.find("string") {
+        out.push_str(&rem[..pos]);
+        if let Some(arg) = args.get(used) {
+            out.push_str(arg);
+            used += 1;
+        } else {
             // 服务器未回传该位实参（无消息文件服务器对多参错误常只回传部分）：
             // 显示 <未知> 而非保留字面 "string"，避免拼出半真半假的文案
-            None => out.push_str("<未知>"),
+            out.push_str("<未知>");
         }
-        out.push_str(part);
+        rem = &rem[pos + "string".len()..];
     }
-    (out, rest.cloned().collect())
+    out.push_str(rem);
+    &args[used..]
 }
 
 /// 服务器错误（ORA 码 + 原文）→ 展示文案。
@@ -131,28 +155,25 @@ pub(crate) fn server_text(code: i32, raw: &str) -> String {
 pub(crate) fn sniff(msg: &str) -> String {
     if let Some(pos) = msg.find("ORA-") {
         let code_str = &msg[pos + 4..];
-        let digits: String = code_str
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(code) = digits.parse::<i32>() {
-            if let Some(text) = oracle_error_text(code) {
-                if msg.contains("No message file") {
-                    return format_error_text(code, &text, &[]);
-                }
-                let mut out = msg.to_string();
-                out.push_str("\n中文：");
-                out.push_str(text.message);
-                if !text.cause.is_empty() {
-                    out.push_str("\n原因：");
-                    out.push_str(text.cause);
-                }
-                if !text.action.is_empty() {
-                    out.push_str("\n处理建议：");
-                    out.push_str(text.action);
-                }
-                return out;
+        let digit_len = code_str.bytes().take_while(u8::is_ascii_digit).count();
+        if let Ok(code) = code_str[..digit_len].parse::<i32>()
+            && let Some(text) = oracle_error_text(code)
+        {
+            if msg.contains("No message file") {
+                return format_error_text(code, &text, &[]);
             }
+            let mut out = msg.to_string();
+            out.push_str("\n中文：");
+            out.push_str(text.message);
+            if !text.cause.is_empty() {
+                out.push_str("\n原因：");
+                out.push_str(text.cause);
+            }
+            if !text.action.is_empty() {
+                out.push_str("\n处理建议：");
+                out.push_str(text.action);
+            }
+            return out;
         }
     }
     msg.to_string()
@@ -179,7 +200,6 @@ fn extract_error_arguments(raw: &str) -> Vec<String> {
 /// go-ora 的 translate() 只兜 16 个码、其余仅回 `ORA-xxxxx`；本表更宽，
 /// 缺消息文件的服务器（OCI 形态最常见）也能给出可读中文。
 /// 未收录的码在 oracle_err 里回落为纯码，不会误导。
-#[inline(always)]
 fn oracle_ora_hint(code: i32) -> Option<&'static str> {
     Some(match code {
         // 约束 / 数据完整性
@@ -336,6 +356,15 @@ mod tests {
         assert!(out.contains("EXTRA"), "got: {out}");
     }
 
+    #[test]
+    fn fewer_arguments_leave_remaining_placeholder() {
+        let out = server_text(
+            932,
+            "Message 932 not found; No message file; arguments: [\"CHAR\"]",
+        );
+        assert!(out.contains("应为 CHAR，却得到 <未知>"), "got: {out}");
+    }
+
     /// 服务器原文可读（如 JDBC/正常库）：保留原文 + 追加中文解释。
     #[test]
     fn readable_server_text_appends_chinese() {
@@ -349,5 +378,16 @@ mod tests {
     fn unknown_code_falls_back_gracefully() {
         let out = server_text(99999, "whatever");
         assert!(out.contains("ORA-99999"));
+    }
+
+    #[test]
+    fn sniff_edge_cases() {
+        assert_eq!(sniff("no error here"), "no error here");
+        assert_eq!(sniff("ORA-notdigits"), "ORA-notdigits");
+        let s = sniff("TNS listener: ORA-00942");
+        assert!(s.contains("ORA-00942"));
+        assert!(s.contains("中文："));
+        let s2 = sniff("ORA-00904: No message file");
+        assert!(s2.starts_with("ORA-00904："));
     }
 }

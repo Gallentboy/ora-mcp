@@ -29,20 +29,39 @@ impl TtcWriter {
         }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
+    #[inline]
     pub fn put_byte(&mut self, b: u8) {
         self.buf.put_u8(b);
     }
 
+    #[inline]
     pub fn put_bytes(&mut self, data: &[u8]) {
         self.buf.put_slice(data);
+    }
+
+    #[inline]
+    fn put_compressed_u64(&mut self, num: u64, size: u8) {
+        let be_bytes = num.to_be_bytes();
+        let start = (num.leading_zeros() / 8) as usize;
+        let valid = &be_bytes[start..];
+        let actual_size = (size as usize).min(valid.len());
+
+        if actual_size == 0 {
+            self.buf.put_u8(0);
+        } else {
+            self.buf.put_u8(actual_size as u8);
+            self.buf.put_slice(&valid[..actual_size]);
+        }
     }
 
     pub fn put_uint(&mut self, num: u64, size: u8, big_endian: bool, compress: bool) {
@@ -52,20 +71,7 @@ impl TtcWriter {
         }
 
         if compress {
-            let be_bytes = num.to_be_bytes();
-            let mut start = 0;
-            while start < 8 && be_bytes[start] == 0 {
-                start += 1;
-            }
-            let valid = &be_bytes[start..];
-            let actual_size = (size as usize).min(valid.len());
-
-            if actual_size == 0 {
-                self.buf.put_u8(0);
-            } else {
-                self.buf.put_u8(actual_size as u8);
-                self.buf.put_slice(&valid[..actual_size]);
-            }
+            self.put_compressed_u64(num, size);
         } else {
             match size {
                 2 => {
@@ -96,20 +102,7 @@ impl TtcWriter {
 
     pub fn put_int(&mut self, num: i64, size: u8, big_endian: bool, compress: bool) {
         if compress {
-            let be_bytes = (num as u64).to_be_bytes();
-            let mut start = 0;
-            while start < 8 && be_bytes[start] == 0 {
-                start += 1;
-            }
-            let valid = &be_bytes[start..];
-            let actual_size = (size as usize).min(valid.len());
-
-            if actual_size == 0 {
-                self.buf.put_u8(0);
-            } else {
-                self.buf.put_u8(actual_size as u8);
-                self.buf.put_slice(&valid[..actual_size]);
-            }
+            self.put_compressed_u64(num as u64, size);
         } else {
             self.put_uint(num as u64, size, big_endian, false);
         }
@@ -192,5 +185,51 @@ mod tests {
         let mut reader = TtcReader::new(&mut bytes);
         let val = reader.get_int(4, true, true).unwrap();
         assert_eq!(val, 1234567);
+    }
+
+    #[test]
+    fn test_put_compressed_u64_matches_legacy_loop() {
+        let cases: &[u64] = &[
+            0,
+            1,
+            0x7F,
+            0x80,
+            0xFF,
+            0x0100,
+            0xFFFF,
+            0x0102_0304,
+            u32::MAX as u64,
+            0x0000_FFFF_FFFF_FFFF,
+            0x0123_4567_89AB_CDEF,
+            u64::MAX,
+            (-1i64) as u64,
+            i64::MIN as u64,
+        ];
+        for &num in cases {
+            for size in [2u8, 4, 8] {
+                let mut w_new = TtcWriter::new();
+                w_new.put_uint(num, size, true, true);
+
+                let mut w_ref = TtcWriter::new();
+                let be_bytes = num.to_be_bytes();
+                let mut start = 0;
+                while start < 8 && be_bytes[start] == 0 {
+                    start += 1;
+                }
+                let valid = &be_bytes[start..];
+                let actual_size = (size as usize).min(valid.len());
+                if actual_size == 0 {
+                    w_ref.buf.put_u8(0);
+                } else {
+                    w_ref.buf.put_u8(actual_size as u8);
+                    w_ref.buf.put_slice(&valid[..actual_size]);
+                }
+                assert_eq!(
+                    w_new.freeze(),
+                    w_ref.freeze(),
+                    "mismatch for num={num:#x} size={size}"
+                );
+            }
+        }
     }
 }
