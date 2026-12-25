@@ -283,9 +283,18 @@ fn try_decode_number_to_decimal_fast(b: &[u8]) -> Option<Decimal> {
         }
         s as u32
     };
-    while scale > 0 && mantissa % 10 == 0 {
-        mantissa /= 10;
-        scale -= 1;
+    if scale > 0 && mantissa <= u64::MAX as i128 {
+        let mut m = mantissa as u64;
+        while scale > 0 && m % 10 == 0 {
+            m /= 10;
+            scale -= 1;
+        }
+        mantissa = m as i128;
+    } else {
+        while scale > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
     }
 
     if !positive {
@@ -436,6 +445,7 @@ fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
 }
 
 /// 零分配 `i64` → Oracle NUMBER 栈缓冲编码（返回写入字节数，恒 ≤ 22）。
+#[inline]
 pub fn encode_i64_to_number_into(val: i64, out: &mut [u8; 22]) -> usize {
     if val == 0 {
         out[0] = 0x80;
@@ -679,6 +689,8 @@ mod encode_tests {
             "-1.5",
             "123.4",
             "123.45",
+            "12345678901234567890.1",
+            "-12345678901234567890.1",
             "-98765.4321",
             "0.000000000000000000000000001",
             "9999999999999999999999999999",

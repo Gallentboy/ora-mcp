@@ -409,6 +409,43 @@ impl Conn {
         Ok(None)
     }
 
+    /// 跳过 CLR 字节流（零堆分配，语义与 `read_clr` 一致）。
+    pub async fn skip_clr(&mut self) -> Result<()> {
+        self.ensure_in_buffer(1).await?;
+        let first = self.in_buffer[0];
+        if first == 0 || first == 0xFF || first == 0xFD {
+            self.in_buffer.advance(1);
+            return Ok(());
+        }
+        if first != 0xFE {
+            let len = first as usize;
+            self.ensure_in_buffer(1 + len).await?;
+            self.in_buffer.advance(1 + len);
+            return Ok(());
+        }
+        self.in_buffer.advance(1);
+        loop {
+            self.ensure_in_buffer(1).await?;
+            let chunk_len = self.in_buffer[0] as usize;
+            if chunk_len == 0 {
+                self.in_buffer.advance(1);
+                break;
+            }
+            self.ensure_in_buffer(1 + chunk_len).await?;
+            self.in_buffer.advance(1 + chunk_len);
+        }
+        Ok(())
+    }
+
+    /// 跳过 DLC（长度前缀 int(4,comp) + CLR，零堆分配）。
+    pub async fn skip_dlc(&mut self) -> Result<()> {
+        let length = self.read_ci(4).await? as usize;
+        if length > 0 {
+            self.skip_clr().await?;
+        }
+        Ok(())
+    }
+
     /// Ping server with ping routine.
     pub async fn ping(&mut self) -> Result<()> {
         PingRoutine::new().call(self).await

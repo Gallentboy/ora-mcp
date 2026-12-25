@@ -227,6 +227,10 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         // Msg 8 的前两个 int4 = 快照 SCN（LOB 预取轮的 al8i4[5]/[6] 需回放）
         let mut scn: [u64; 2] = [0; 2];
         // 出参（OUT/INOUT）回读值，下标与 params 对齐
+        let has_output_params = self
+            .params
+            .iter()
+            .any(|p| p.direction != super::bind::Direction::Input);
         let mut output_values: Vec<crate::queryable::OracleValue> =
             vec![crate::queryable::OracleValue::Null; self.params.len()];
 
@@ -258,12 +262,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     // 行数据到达。有出参（OUT/INOUT）时本消息体是「出参值区」
                     // 而非行数据（go-ora case 7 的 containOutputPars 分支）：
                     // 按序读每个非 Input 参数的 CLR，再跟一个压缩 int2。
-                    if !self.params.is_empty()
-                        && self
-                            .params
-                            .iter()
-                            .any(|p| p.direction != super::bind::Direction::Input)
-                    {
+                    if has_output_params {
                         for (idx, p) in self.params.iter().enumerate() {
                             if p.direction == super::bind::Direction::Input {
                                 continue;
@@ -304,10 +303,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     let _ = conn.read_ci(2).await?;
                     let kv_count = conn.read_ci(2).await? as usize;
                     for _ in 0..kv_count {
-                        conn.ensure_in_buffer(1).await?;
-                        let _ = conn.read_dlc().await?; // key
-                        conn.ensure_in_buffer(1).await?;
-                        let _ = conn.read_dlc().await?; // value
+                        conn.skip_dlc().await?; // key
+                        conn.skip_dlc().await?; // value
                         let _ = conn.read_ci(4).await?; // flag/num
                     }
                     if conn.ttc_version >= 4 {
@@ -557,8 +554,8 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         let _ = conn.read_ci(2).await?;
                         let kv_count = conn.read_ci(2).await? as usize;
                         for _ in 0..kv_count {
-                            let _ = conn.read_dlc().await?;
-                            let _ = conn.read_dlc().await?;
+                            conn.skip_dlc().await?;
+                            conn.skip_dlc().await?;
                             let _ = conn.read_ci(4).await?;
                         }
                         if conn.ttc_version >= 4 {

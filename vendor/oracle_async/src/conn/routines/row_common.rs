@@ -154,7 +154,7 @@ pub async fn read_ref_cursor(conn: &mut Conn) -> Result<(Arc<Vec<ColumnMeta>>, u
             columns.push(read_column_meta(conn).await?);
         }
     }
-    let _ = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
     if conn.ttc_version >= 3 {
         let _ = conn.read_ci(4).await?;
         let _ = conn.read_ci(4).await?;
@@ -164,7 +164,7 @@ pub async fn read_ref_cursor(conn: &mut Conn) -> Result<(Arc<Vec<ColumnMeta>>, u
         let _ = conn.read_ci(4).await?;
     }
     if conn.ttc_version >= 5 {
-        let _ = conn.read_dlc().await?;
+        conn.skip_dlc().await?;
     }
     let cursor_id = conn.read_ci(4).await? as u16;
     if cursor_id == 0 {
@@ -239,7 +239,7 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
     let _max_len = conn.read_ci(4).await?;
     let _max_no_of_array = conn.read_ci(4).await?;
     let _cont_flag = conn.read_ci(4).await?; // TTC<10 压缩 int(4)
-    let _to_id = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
     let _version = conn.read_ci(2).await?;
     let _charset_id = conn.read_ci(2).await?;
     let _charset_form = conn.get_byte().await?;
@@ -249,8 +249,8 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
     let _v7_name_len = conn.get_byte().await?; // v7 名称长度（弃）
     let name_bytes = conn.read_dlc().await?.unwrap_or_default();
     let col_name = charset::decode(&name_bytes, conn.server_charset as u32);
-    let _schema = conn.read_dlc().await?;
-    let _type_name = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
+    conn.skip_dlc().await?;
     // TTC>=3：一个压缩 int(2)；TTC>=6：uds_flags 压缩 int(4)
     if conn.ttc_version >= 3 {
         let _ = conn.read_ci(2).await?;
