@@ -128,6 +128,8 @@ pub struct Db {
     tx_conn: std::sync::Arc<tokio::sync::Mutex<Option<deadpool::managed::Object<ConnManager>>>>,
     /// 无锁事务状态镜像，供 `sessions_list` 等只读路径读取而不阻塞于 `tx_conn` 锁。
     in_tx_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 目标库是否支持 SQL BOOLEAN 绑定（Oracle 23c+ 为 true；11g–21c 回退为 1/0 整数）。
+    supports_sql_bool: bool,
 }
 
 impl Db {
@@ -165,12 +167,14 @@ impl Db {
         .build()
         .map_err(|e| DbError::Connect(format!("connection pool build failed: {e}")))?;
 
-        let db = Self {
+        let mut db = Self {
             pool,
             tx_conn: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             in_tx_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            supports_sql_bool: false,
         };
         let banner = db.fetch_banner().await?;
+        db.supports_sql_bool = banner_supports_sql_bool(&banner);
         spawn_heartbeat(db.pool.clone());
         Ok((db, banner))
     }
@@ -342,7 +346,7 @@ impl Db {
         require_readonly(sql)?;
         let bind_params: Vec<ora_async::BindParam> = params
             .iter()
-            .map(json_to_bind_param)
+            .map(|v| json_to_bind_param(v, self.supports_sql_bool))
             .collect::<Result<_, _>>()?;
 
         if let Some(secs) = timeout_secs {
@@ -1110,7 +1114,7 @@ impl Db {
         );
         let bind_params: Vec<ora_async::BindParam> = params
             .iter()
-            .map(json_to_bind_param)
+            .map(|v| json_to_bind_param(v, self.supports_sql_bool))
             .collect::<Result<_, _>>()?;
         let qr = self.run_query(&sql, bind_params, 1).await?;
 
@@ -1889,12 +1893,26 @@ fn binary_preview(b: &[u8]) -> String {
     }
 }
 
+/// 解析 Oracle 版本 banner，判定是否支持 SQL BOOLEAN 绑定（Oracle 23c+）。
+fn banner_supports_sql_bool(banner: &str) -> bool {
+    let Some((_, rest)) = banner.split_once("Release ") else {
+        return false;
+    };
+    let major_str = rest.split('.').next().unwrap_or("");
+    major_str.parse::<u32>().is_ok_and(|major| major >= 23)
+}
+
 /// JSON 绑定值 → `ora_async::BindParam`（位置参数 `:1`, `:2`, ...）。
-fn json_to_bind_param(v: &Value) -> Result<ora_async::BindParam, DbError> {
+/// Oracle 23c 以前不支持 SQL `BOOLEAN` 绑定（会报 ORA-03115），自动回退为 `1` / `0`。
+fn json_to_bind_param(
+    v: &Value,
+    supports_sql_bool: bool,
+) -> Result<ora_async::BindParam, DbError> {
     use ora_async::{BindParam, BindValue};
     let bv = match v {
         Value::Null => BindValue::Null,
-        Value::Bool(b) => BindValue::Bool(*b),
+        Value::Bool(b) if supports_sql_bool => BindValue::Bool(*b),
+        Value::Bool(b) => BindValue::Int(i64::from(*b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 BindValue::Int(i)
@@ -2038,13 +2056,32 @@ mod tests {
     #[test]
     fn json_to_bind_param_variants() {
         use ora_async::BindValue;
-        assert!(matches!(json_to_bind_param(&Value::Null).unwrap().value, BindValue::Null));
-        assert!(matches!(json_to_bind_param(&json!(true)).unwrap().value, BindValue::Bool(true)));
-        assert!(matches!(json_to_bind_param(&json!(42)).unwrap().value, BindValue::Int(42)));
-        assert!(matches!(json_to_bind_param(&json!(3.5)).unwrap().value, BindValue::Float(f) if (f - 3.5).abs() < f64::EPSILON));
-        assert!(matches!(json_to_bind_param(&json!("abc")).unwrap().value, BindValue::Text(s) if s == "abc"));
-        assert!(json_to_bind_param(&json!([1, 2])).is_err());
-        assert!(json_to_bind_param(&json!({"a": 1})).is_err());
+        assert!(matches!(json_to_bind_param(&Value::Null, true).unwrap().value, BindValue::Null));
+        assert!(matches!(json_to_bind_param(&json!(true), true).unwrap().value, BindValue::Bool(true)));
+        assert!(matches!(json_to_bind_param(&json!(true), false).unwrap().value, BindValue::Int(1)));
+        assert!(matches!(json_to_bind_param(&json!(false), false).unwrap().value, BindValue::Int(0)));
+        assert!(matches!(json_to_bind_param(&json!(42), false).unwrap().value, BindValue::Int(42)));
+        assert!(matches!(json_to_bind_param(&json!(3.5), false).unwrap().value, BindValue::Float(f) if (f - 3.5).abs() < f64::EPSILON));
+        assert!(matches!(json_to_bind_param(&json!("abc"), false).unwrap().value, BindValue::Text(s) if s == "abc"));
+        assert!(json_to_bind_param(&json!([1, 2]), false).is_err());
+        assert!(json_to_bind_param(&json!({"a": 1}), false).is_err());
+    }
+
+    #[test]
+    fn banner_supports_sql_bool_cases() {
+        assert!(!banner_supports_sql_bool(
+            "Oracle Database 11g Enterprise Edition Release 11.2.0.4.0 - 64bit Production"
+        ));
+        assert!(!banner_supports_sql_bool(
+            "Oracle Database 19c Enterprise Edition Release 19.0.0.0.0 - Production"
+        ));
+        assert!(!banner_supports_sql_bool("unknown banner"));
+        assert!(banner_supports_sql_bool(
+            "Oracle Database 23ai Free Release 23.4.0.0.0 - Develop, Learn, and Run for Free"
+        ));
+        assert!(banner_supports_sql_bool(
+            "Oracle Database 26c Enterprise Edition Release 26.1.0.0.0"
+        ));
     }
 
     #[test]

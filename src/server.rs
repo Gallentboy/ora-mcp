@@ -1033,7 +1033,7 @@ pub struct ReadLobChunkArgs {
     pub owner: Option<String>,
     /// 1-based start offset in chars (CLOB) or bytes (BLOB). Default 1.
     pub offset: Option<usize>,
-    /// Chunk length: default/max 4000 chars for CLOB, 512 bytes for BLOB.
+    /// Chunk length: default/max 1000 chars for CLOB, 512 bytes for BLOB.
     pub length: Option<usize>,
     /// LOB type: `CLOB` (default) or `BLOB`.
     pub kind: Option<String>,

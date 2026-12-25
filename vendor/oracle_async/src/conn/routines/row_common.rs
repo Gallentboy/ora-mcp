@@ -520,6 +520,13 @@ pub async fn read_row(
         let val = match col.data_type {
             TnsType::Clob => read_lob_inline(conn, true, cell_buf).await?,
             TnsType::Blob | TnsType::BFile => read_lob_inline(conn, false, cell_buf).await?,
+            // Oracle 对 `SELECT NULL AS col FROM dual` 等无类型字面量列描述 max_len == 0，
+            // 且 Msg 7 行流中不发送该列的 CLR 字节；若强行 read_clr 会吞掉后续 MsgCode 导致流错位
+            TnsType::NChar | TnsType::Varchar | TnsType::Char | TnsType::NullStr
+                if col.max_len == 0 =>
+            {
+                OracleValue::Null
+            }
             _ => {
                 if conn.read_clr_into(cell_buf).await? {
                     decode_cell(&col.data_type, cell_buf, col.charset_id)
