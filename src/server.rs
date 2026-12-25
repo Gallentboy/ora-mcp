@@ -908,7 +908,7 @@ impl OraMcp {
     }
 }
 
-#[tool_handler(name = "ora-mcp", version = "1.0.0")]
+#[tool_handler(name = "ora-mcp", version = "1.1.0")]
 impl rmcp::ServerHandler for OraMcp {}
 
 // ----------------------------------------------------------------------
