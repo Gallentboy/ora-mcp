@@ -4,9 +4,11 @@
 //! - 会话：tokio RwLock，单活跃会话语义（connect 切换数据源）
 //! - Db 是 deadpool 池的廉价 Clone 包装：并发工具调用各借各的连接
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use tokio::sync::RwLock;
 
 use crate::config::{BookLock, ConnectionBook, ConnectionDef, ConnectionSummary};
@@ -28,10 +30,27 @@ pub struct Session {
     pub banner: String,
 }
 
+/// `sessions_list` 返回的会话摘要。
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveSessionSummary {
+    pub connection_name: String,
+    pub is_active: bool,
+    pub in_transaction: bool,
+    pub connected_since: String,
+    pub database_banner: String,
+    pub pool: crate::db::PoolStats,
+}
+
+#[derive(Default)]
+struct SessionManager {
+    active: Option<String>,
+    sessions: BTreeMap<String, Session>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     book: Arc<std::sync::RwLock<ConnectionBook>>,
-    session: Arc<RwLock<Option<Session>>>,
+    sessions: Arc<RwLock<SessionManager>>,
     read_only: bool,
 }
 
@@ -44,7 +63,7 @@ impl AppState {
     pub fn new_with_mode(book: ConnectionBook, read_only: bool) -> Self {
         Self {
             book: Arc::new(std::sync::RwLock::new(book)),
-            session: Arc::new(RwLock::new(None)),
+            sessions: Arc::new(RwLock::new(SessionManager::default())),
             read_only,
         }
     }
@@ -244,64 +263,112 @@ impl AppState {
         })
     }
 
-    /// 幂等复用检查：如果当前会话已经连着目标库，且连接池测活（ping）依然健康，
-    /// 直接复用已有连接池，无需销毁重建和重新走 TCP 认证握手。
+    /// 幂等复用检查：若目标连接已在多会话表中打开且 ping 健康，将其设为活跃会话并直接复用。
     pub async fn check_reusable_session(&self, name: &str) -> Option<(String, crate::db::SessionInfo)> {
-        let guard = self.session.read().await;
-        if let Some(session) = guard.as_ref()
-            && session.name == name
-            && session.db.ping().await.is_ok()
-            && let Ok(info) = session.db.session_info().await
-        {
-            return Some((session.banner.clone(), info));
+        let (banner, info) = {
+            let guard = self.sessions.read().await;
+            let session = guard.sessions.get(name)?;
+            if session.db.ping().await.is_err() {
+                return None;
+            }
+            let info = session.db.session_info().await.ok()?;
+            (session.banner.clone(), info)
+        };
+        let mut mgr = self.sessions.write().await;
+        if mgr.sessions.contains_key(name) {
+            mgr.active = Some(name.to_string());
+            Some((banner, info))
+        } else {
+            None
         }
-        None
     }
 
-    /// 取当前会话的只读句柄；未连接返回 NotConnected。
+    /// 取当前活跃会话的只读句柄；未连接返回 NotConnected。
     pub async fn session(&self) -> Result<SessionRef<'_>, DbError> {
-        let guard = self.session.read().await;
-        if guard.is_none() {
+        let guard = self.sessions.read().await;
+        let Some(active_name) = guard.active.clone() else {
+            return Err(DbError::NotConnected);
+        };
+        if !guard.sessions.contains_key(&active_name) {
             return Err(DbError::NotConnected);
         }
-        Ok(SessionRef { _guard: guard })
+        Ok(SessionRef {
+            _guard: guard,
+            active_name,
+        })
     }
 
-    /// 建立会话（替换已有会话，旧池先关闭）。
+    /// 建立会话并设为活跃（仅替换同名旧池，其余已打开会话保持存活）。
     pub async fn set_session(&self, name: &str, db: Db, banner: String) {
-        let old = self.session.write().await.replace(Session {
-            name: name.to_string(),
-            connected_at: Utc::now(),
-            db,
-            banner,
-        });
+        let old = {
+            let mut mgr = self.sessions.write().await;
+            mgr.active = Some(name.to_string());
+            mgr.sessions.insert(
+                name.to_string(),
+                Session {
+                    name: name.to_string(),
+                    connected_at: Utc::now(),
+                    db,
+                    banner,
+                },
+            )
+        };
         if let Some(old) = old {
             old.db.close();
         }
     }
 
-    /// 关闭并取走当前会话，返回其名称（用于结果汇报）。
+    /// 关闭并取走当前活跃会话；若仍有其他打开会话，则自动切换活跃指针到第一个剩余会话。
     pub async fn take_session(&self) -> Option<Session> {
-        self.session.write().await.take()
+        let mut mgr = self.sessions.write().await;
+        let active = mgr.active.take()?;
+        let removed = mgr.sessions.remove(&active);
+        mgr.active = mgr.sessions.keys().next().cloned();
+        removed
+    }
+
+    /// 关闭并取走指定名称的会话；若移除的正好是当前活跃会话，则切换到第一个剩余会话。
+    pub async fn take_session_by_name(&self, name: &str) -> Option<Session> {
+        let mut mgr = self.sessions.write().await;
+        let removed = mgr.sessions.remove(name)?;
+        if mgr.active.as_deref() == Some(name) {
+            mgr.active = mgr.sessions.keys().next().cloned();
+        }
+        Some(removed)
+    }
+
+    /// 列出全部已打开的会话（按连接名有序）。
+    pub async fn list_active_sessions(&self) -> Vec<ActiveSessionSummary> {
+        let guard = self.sessions.read().await;
+        let mut out = Vec::with_capacity(guard.sessions.len());
+        for (name, s) in &guard.sessions {
+            out.push(ActiveSessionSummary {
+                connection_name: name.clone(),
+                is_active: guard.active.as_deref() == Some(name.as_str()),
+                in_transaction: s.db.in_tx().await,
+                connected_since: s.connected_at.to_rfc3339(),
+                database_banner: s.banner.clone(),
+                pool: s.db.pool_stats(),
+            });
+        }
+        out
     }
 }
 
 /// 会话只读借用守卫：持有 RwLock 读锁期间可安全并发查询。
 pub struct SessionRef<'a> {
-    _guard: tokio::sync::RwLockReadGuard<'a, Option<Session>>,
+    _guard: tokio::sync::RwLockReadGuard<'a, SessionManager>,
+    active_name: String,
 }
 
 impl SessionRef<'_> {
     #[inline]
     pub fn name(&self) -> &str {
-        match self._guard.as_ref() {
-            Some(s) => &s.name,
-            None => "",
-        }
+        &self.active_name
     }
 
     pub fn db(&self) -> &Db {
-        match self._guard.as_ref() {
+        match self._guard.sessions.get(&self.active_name) {
             Some(s) => &s.db,
             None => unreachable!("SessionRef 只在会话存在时构造"),
         }

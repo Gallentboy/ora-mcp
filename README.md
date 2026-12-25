@@ -10,20 +10,24 @@
 
 ---
 
-## 工具清单（19 个）
+## 工具清单（23 个）
 
 | 工具 | 说明 |
 |---|---|
 | `connections_list` | 列出已保存的命名连接（密码永不返回），支持名称子串过滤 |
 | `add_connection` | **运行时新增连接并落盘**：支持 `host[:port]/service` 与 `host[:port]/sid:<SID>`，自动测活并拒绝重复（同名或相同目标） |
 | `update_connection` | 更新已保存连接的 `user` / `password` / `dsn` 并原子落盘 |
-| `remove_connection` | 删除已保存连接（若为当前活跃会话则先断开） |
+| `remove_connection` | 删除已保存连接（同步关闭同名活跃或后台会话） |
 | `test_connection` | 不切换当前会话，独立测活并返回耗时 `elapsed_ms` 与版本 banner |
-| `connect` | 按名称连接数据库，返回版本 banner 上下文；自带**幂等测活复用**，已连接且健康时直接复用不重建池 |
-| `disconnect` | 断开当前会话（关闭连接池） |
+| `connect` | 按名称连接数据库（多会话保留其他已开池），返回版本 banner 上下文；自带**幂等测活复用** |
+| `disconnect` | 断开当前活跃会话（或指定 `connection_name` 的已开会话） |
+| `sessions_list` | 列出全部已打开的多连接会话、活跃标记、事务状态与连接池指标 |
 | `connection_stats` | **查询连接与池状态**：同时汇报客户端池指标与 Oracle 服务端会话指标 |
 | `query` | 只读查询（SELECT/WITH，自动跳过前导注释），支持位置绑定参数 `params`（`:1`, `:2`, ...）与 `timeout_secs` 超时保护 |
-| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（自动提交事务）；程序单元编译自动精准定位该对象的 `USER_ERRORS`（只读模式下拒绝） |
+| `execute_sql` | 执行 DDL、DML、匿名 PL/SQL 块（无显式事务时自动提交，事务内返回 `committed: false`）；程序单元编译自动精准定位 `USER_ERRORS`（只读模式下拒绝） |
+| `begin_tx` | 开启显式事务（独占一条连接禁用自动提交，直到 `commit` 或 `rollback`） |
+| `commit` | 提交当前显式事务并归还连接至池 |
+| `rollback` | 回滚当前显式事务并归还连接至池 |
 | `execute_sql_file` | **执行 SQL 脚本文件**（等价于 `@file.sql`）：支持 `dry_run` 预演、自动识别 `;` 与 PL/SQL 独立行 `/`、UTF-8/GB18030 自动回退 |
 | `list_objects` | 列出 schema 对象（TABLE/VIEW/PROCEDURE/FUNCTION/SEQUENCE/PACKAGE/PACKAGE BODY/TRIGGER/INDEX/TYPE/SYNONYM/MATERIALIZED VIEW），支持 LIKE 与跨 schema `owner` 过滤 |
 | `describe_table` | 结构化描述表/视图（列定义、类型/精度、可空、默认值、列注释、PK/UK/FK/CHK 约束与 `num_rows` 估算行数） |

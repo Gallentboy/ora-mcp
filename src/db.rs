@@ -104,6 +104,8 @@ const CELL_BINARY_MAX: usize = 512;
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<ConnManager>,
+    /// 显式事务占用的专属连接；为 Some 时 execute 不自动提交，query 也在此连接上读取未提交变更。
+    tx_conn: std::sync::Arc<tokio::sync::Mutex<Option<deadpool::managed::Object<ConnManager>>>>,
 }
 
 impl Db {
@@ -141,10 +143,54 @@ impl Db {
         .build()
         .map_err(|e| DbError::Connect(format!("connection pool build failed: {e}")))?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            tx_conn: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        };
         let banner = db.fetch_banner().await?;
         spawn_heartbeat(db.pool.clone());
         Ok((db, banner))
+    }
+
+    /// 开启显式事务（独占一条连接，直到 commit/rollback 或断开连接）。
+    pub async fn begin_tx(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        if guard.is_some() {
+            return Err(DbError::Sql(
+                "a transaction is already active; call `commit` or `rollback` first".into(),
+            ));
+        }
+        let conn = self.checkout_raw().await.map_err(db_error_from)?;
+        *guard = Some(conn);
+        Ok(())
+    }
+
+    /// 提交当前显式事务并归还连接至池。
+    pub async fn commit_tx(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        let Some(mut conn) = guard.take() else {
+            return Err(DbError::Sql(
+                "no active transaction; call `begin_tx` first".into(),
+            ));
+        };
+        conn.commit().await.map_err(db_error_from)
+    }
+
+    /// 回滚当前显式事务并归还连接至池。
+    pub async fn rollback_tx(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        let Some(mut conn) = guard.take() else {
+            return Err(DbError::Sql(
+                "no active transaction; call `begin_tx` first".into(),
+            ));
+        };
+        conn.rollback().await.map_err(db_error_from)
+    }
+
+    /// 当前会话是否处于显式事务中。
+    #[inline]
+    pub async fn in_tx(&self) -> bool {
+        self.tx_conn.lock().await.is_some()
     }
 
     /// 对连接池借出一条连接进行协议级 ping 测活。
@@ -263,6 +309,25 @@ impl Db {
                 "read-only statement: use the `query` tool for SELECT/WITH".into(),
             ));
         }
+
+        // 若处于显式事务中：在事务专属连接上执行且不自动提交，也不做断线重试
+        {
+            let mut guard = self.tx_conn.lock().await;
+            if let Some(conn) = guard.as_mut() {
+                let mut rs = conn.query(sql).await.map_err(db_error_from)?;
+                let affected = rs.rows_affected();
+                let _ = rs.close().await;
+                drop(guard);
+                if let Some(unit_name) = extract_program_unit_name(sql) {
+                    let errors = self.fetch_user_errors(&unit_name).await?;
+                    if !errors.is_empty() {
+                        return Err(DbError::Compile(errors));
+                    }
+                }
+                return Ok(classify_exec(sql, affected));
+            }
+        }
+
         // Ok(Ok(n)) = 语句+提交成功；Ok(Err(msg)) = 提交阶段失败（终态，不重试）；
         // Err(e) = 语句阶段失败（断线则换连接重试）
         let outcome = self
@@ -853,68 +918,87 @@ impl Db {
         self.pool.close();
     }
 
-    /// 通用查询执行（只读）：借连接 → 执行（可选绑定）→ 限行收集 → 关游标 → 归还。
-    /// 断线自动换连接重试（绑定参数每次尝试克隆，开销可忽略）。
+    /// 通用查询执行（只读）：若处于显式事务中则在事务连接上执行（可见未提交变更），
+    /// 否则借池连接并支持断线自动换新重试。
     async fn run_query(
         &self,
         sql: &str,
         params: Vec<ora_async::BindParam>,
         max_rows: usize,
     ) -> Result<QueryResult, DbError> {
+        {
+            let mut guard = self.tx_conn.lock().await;
+            if let Some(conn) = guard.as_mut() {
+                return run_query_on_conn(conn, sql, &params, max_rows)
+                    .await
+                    .map_err(db_error_from);
+            }
+        }
         self.retry_on_wire(|| {
             Box::pin(async {
                 let mut conn = self.checkout_raw().await?;
-                let mut rs = if params.is_empty() {
-                    conn.query(sql).await?
-                } else {
-                    conn.query_with_params(sql, params.clone()).await?
-                };
-
-                let columns = rs
-                    .columns()
-                    .iter()
-                    .map(|c| ColumnInfo {
-                        name: c.name.clone(),
-                        type_name: format!("{:?}", c.data_type),
-                    })
-                    .collect();
-
-                let mut rows = Vec::with_capacity(max_rows.min(64));
-                let mut truncated = false;
-                loop {
-                    match rs.next_row().await {
-                        Ok(Some(row)) => {
-                            rows.push(
-                                row.take_values()
-                                    .into_iter()
-                                    .map(value_to_json)
-                                    .collect::<Vec<_>>(),
-                            );
-                            if rows.len() >= max_rows {
-                                truncated = true;
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            // 出错路径同样必须关游标
-                            let _ = rs.close().await;
-                            return Err(e);
-                        }
-                    }
-                }
-                let _ = rs.close().await;
-
-                Ok(QueryResult {
-                    row_count: rows.len(),
-                    columns,
-                    rows,
-                    truncated,
-                })
+                run_query_on_conn(&mut conn, sql, &params, max_rows).await
             })
         })
         .await
     }
+}
+
+async fn run_query_on_conn(
+    conn: &mut ora_async::Conn,
+    sql: &str,
+    params: &[ora_async::BindParam],
+    max_rows: usize,
+) -> Result<QueryResult, ora_async::Error> {
+    let mut rs = if params.is_empty() {
+        conn.query(sql).await?
+    } else {
+        conn.query_with_params(sql, params.to_vec()).await?
+    };
+
+    let columns = rs
+        .columns()
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name.clone(),
+            type_name: format!("{:?}", c.data_type),
+        })
+        .collect();
+
+    let mut rows = Vec::with_capacity(max_rows.min(64));
+    let mut truncated = false;
+    loop {
+        match rs.next_row().await {
+            Ok(Some(row)) => {
+                rows.push(
+                    row.take_values()
+                        .into_iter()
+                        .map(value_to_json)
+                        .collect::<Vec<_>>(),
+                );
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = rs.close().await;
+                return Err(e);
+            }
+        }
+    }
+    let _ = rs.close().await;
+
+    Ok(QueryResult {
+        row_count: rows.len(),
+        columns,
+        rows,
+        truncated,
+    })
+}
+
+impl Db {
 
     /// 获取当前本地连接池的状态（死锁无争用，原子读取内存计数）
     pub fn pool_stats(&self) -> PoolStats {

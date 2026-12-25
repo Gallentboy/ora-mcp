@@ -211,13 +211,18 @@ impl OraMcp {
         })))
     }
 
-    /// Disconnect the current database session. Safe to call when already disconnected.
-    #[tool(description = "Disconnect the current database session.")]
+    /// Disconnect the active database session, or a specific open session by name.
+    /// Safe to call when already disconnected.
+    #[tool(description = "Disconnect the active database session (or a named open session).")]
     async fn disconnect(
         &self,
-        Parameters(_): Parameters<DisconnectArgs>,
+        Parameters(args): Parameters<ConnectionStatsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        match self.state.take_session().await {
+        let taken = match args.connection_name.as_deref() {
+            Some(name) => self.state.take_session_by_name(name).await,
+            None => self.state.take_session().await,
+        };
+        match taken {
             Some(session) => {
                 let name = session.name.clone();
                 let since = session.connected_at;
@@ -230,13 +235,26 @@ impl OraMcp {
                 })))
             }
             None => Ok(text_result(
-                json!({ "disconnected": false, "note": "no active session" }),
+                json!({ "disconnected": false, "note": "no matching open session" }),
             )),
         }
     }
 
+    /// List all currently open database sessions, active flag, transaction state, and pool stats.
+    #[tool(description = "List all currently open database sessions (multi-session view), showing which is active and whether a transaction is open.")]
+    async fn sessions_list(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let sessions = self.state.list_active_sessions().await;
+        Ok(text_result(json!({
+            "count": sessions.len(),
+            "sessions": sessions,
+        })))
+    }
+
     /// Remove a saved named connection from the config file.
-    /// If it is currently active, disconnects the session first.
+    /// If it has an open session (active or background), closes it too.
     #[tool(description = "Delete a saved named database connection from the config file.")]
     async fn remove_connection(
         &self,
@@ -247,17 +265,16 @@ impl OraMcp {
             .state
             .try_remove_connection(name)
             .map_err(|msg| McpError::invalid_params(msg, None))?;
-        let was_active = match self.state.session().await {
-            Ok(s) => s.name() == name,
-            Err(_) => false,
-        };
-        if was_active && let Some(session) = self.state.take_session().await {
+        let disconnected = if let Some(session) = self.state.take_session_by_name(name).await {
             session.db.close();
-        }
+            true
+        } else {
+            false
+        };
         Ok(text_result(json!({
             "removed": true,
             "connection_name": name,
-            "disconnected_active_session": was_active,
+            "disconnected_session": disconnected,
             "saved": outcome.saved,
             "saved_to": outcome.saved_to.map(|p| p.display().to_string()),
             "save_error": outcome.save_error,
@@ -438,6 +455,7 @@ impl OraMcp {
             session.name(),
             OneLine(&args.sql, 120)
         );
+        let in_tx = session.db().in_tx().await;
         let outcome = session
             .db()
             .execute(&args.sql)
@@ -446,12 +464,63 @@ impl OraMcp {
         Ok(text_result(match outcome {
             ExecOutcome::DdlOk => json!({ "status": "ok", "kind": "ddl" }),
             ExecOutcome::RowsAffected { count } => {
-                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": true })
+                json!({ "status": "ok", "kind": "dml", "rows_affected": count, "committed": !in_tx })
             }
             ExecOutcome::Plsql { dbms_output } => {
-                json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": true })
+                json!({ "status": "ok", "kind": "plsql", "dbms_output": dbms_output, "committed": !in_tx })
             }
         }))
+    }
+
+    /// Begin an explicit transaction on the active session.
+    /// While active, `execute_sql` does not auto-commit and `query` sees uncommitted writes.
+    #[tool(description = "Begin an explicit transaction on the active session (disables auto-commit until `commit` or `rollback`).")]
+    async fn begin_tx(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.state.is_read_only() {
+            return Err(McpError::invalid_params(
+                "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); transactions disabled",
+                None,
+            ));
+        }
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().begin_tx().await.map_err(DbError::into_mcp)?;
+        Ok(text_result(json!({
+            "in_transaction": true,
+            "connection_name": session.name(),
+        })))
+    }
+
+    /// Commit the active explicit transaction and return its connection to the pool.
+    #[tool(description = "Commit the active explicit transaction started with `begin_tx`.")]
+    async fn commit(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().commit_tx().await.map_err(DbError::into_mcp)?;
+        Ok(text_result(json!({
+            "committed": true,
+            "in_transaction": false,
+            "connection_name": session.name(),
+        })))
+    }
+
+    /// Roll back the active explicit transaction and return its connection to the pool.
+    #[tool(description = "Roll back the active explicit transaction started with `begin_tx`.")]
+    async fn rollback(
+        &self,
+        Parameters(_): Parameters<DisconnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        session.db().rollback_tx().await.map_err(DbError::into_mcp)?;
+        Ok(text_result(json!({
+            "rolled_back": true,
+            "in_transaction": false,
+            "connection_name": session.name(),
+        })))
     }
 
     /// Execute an entire SQL script file (equivalent to CLI `@file.sql`).
