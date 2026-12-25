@@ -42,6 +42,7 @@ struct Token {
 }
 
 impl Token {
+    #[inline]
     fn is_trivia(self) -> bool {
         matches!(
             self.kind,
@@ -49,6 +50,7 @@ impl Token {
         )
     }
 
+    #[inline]
     fn text(self, src: &str) -> &str {
         &src[self.start..self.end]
     }
@@ -274,10 +276,12 @@ fn tokenize(src: &str) -> Vec<Token> {
     tokens
 }
 
+#[inline]
 fn is_word_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
 
+#[inline]
 fn is_word_continue(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$' || c == '#'
 }
@@ -787,31 +791,32 @@ fn try_handle_sqlplus_directive(
     };
 
     let is_skip_directive = is_sqlplus_set
-        || matches!(
-            kw.to_ascii_uppercase().as_str(),
-            "SPOOL"
-                | "WHENEVER"
-                | "SHOW"
-                | "DEFINE"
-                | "UNDEFINE"
-                | "COLUMN"
-                | "COL"
-                | "BREAK"
-                | "COMPUTE"
-                | "TTITLE"
-                | "BTITLE"
-                | "CLEAR"
-                | "PAUSE"
-                | "TIMING"
-                | "ACCEPT"
-                | "VARIABLE"
-                | "VAR"
-                | "PRINT"
-                | "EXIT"
-                | "QUIT"
-                | "DISCONNECT"
-                | "HOST"
-        );
+        || [
+            "SPOOL",
+            "WHENEVER",
+            "SHOW",
+            "DEFINE",
+            "UNDEFINE",
+            "COLUMN",
+            "COL",
+            "BREAK",
+            "COMPUTE",
+            "TTITLE",
+            "BTITLE",
+            "CLEAR",
+            "PAUSE",
+            "TIMING",
+            "ACCEPT",
+            "VARIABLE",
+            "VAR",
+            "PRINT",
+            "EXIT",
+            "QUIT",
+            "DISCONNECT",
+            "HOST",
+        ]
+        .iter()
+        .any(|d| kw.eq_ignore_ascii_case(d));
 
     if !is_skip_directive {
         return None;
@@ -917,7 +922,9 @@ enum CreateUnitKind {
 }
 
 fn detect_create_plsql_unit(tokens: &[Token], mut idx: usize, src: &str) -> Option<CreateUnitKind> {
-    // 跳过 OR REPLACE / EDITIONABLE / NONEDITIONABLE（任意合法组合）
+    // 跳过 OR REPLACE / EDITIONABLE / NONEDITIONABLE（不允许重复出现）
+    let mut had_or_replace = false;
+    let mut had_edition = false;
     for _ in 0..3 {
         idx = advance_to_next_sig(tokens, idx);
         if idx >= tokens.len() || tokens[idx].kind != TokenKind::Word {
@@ -925,11 +932,15 @@ fn detect_create_plsql_unit(tokens: &[Token], mut idx: usize, src: &str) -> Opti
         }
         let w = tokens[idx].text(src);
         if w.eq_ignore_ascii_case("OR") {
+            if had_or_replace {
+                return None;
+            }
             idx = advance_to_next_sig(tokens, idx + 1);
             if idx < tokens.len()
                 && tokens[idx].kind == TokenKind::Word
                 && tokens[idx].text(src).eq_ignore_ascii_case("REPLACE")
             {
+                had_or_replace = true;
                 idx += 1;
                 continue;
             }
@@ -937,6 +948,10 @@ fn detect_create_plsql_unit(tokens: &[Token], mut idx: usize, src: &str) -> Opti
         } else if w.eq_ignore_ascii_case("EDITIONABLE")
             || w.eq_ignore_ascii_case("NONEDITIONABLE")
         {
+            if had_edition {
+                return None;
+            }
+            had_edition = true;
             idx += 1;
             continue;
         }

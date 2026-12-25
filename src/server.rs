@@ -1,11 +1,9 @@
-//! MCP 工具层：8 个工具 + ServerHandler 装配。
+//! MCP 工具层：24 个工具 + ServerHandler 装配。
 //!
-//! 工具面（对齐原 Oracle SQLcl MCP 的核心子集，砍掉 Liquibase/AWR/APEX/agents/skills）：
-//! - 连接：connections_list / connect / disconnect
-//! - 查询：query（只读守卫）
-//! - 执行：execute_sql（DDL/DML/PLSQL，程序单元编译后查 USER_ERRORS）
-//! - 元数据：list_objects / get_ddl（DBMS_METADATA）
-//! - 诊断：explain_plan（EXPLAIN PLAN + DBMS_XPLAN）
+//! - 连接/多会话：connections_list / add_connection / update_connection / remove_connection / test_connection / connect / disconnect / sessions_list / connection_stats
+//! - 查询/LOB：query / read_lob_chunk
+//! - 执行/事务：execute_sql / execute_sql_file / begin_tx / commit / rollback
+//! - 元数据/诊断：list_objects / describe_table / get_indexes / get_relationships / search_source / get_ddl / explain_plan / db_health_check
 
 use rmcp::{
     ErrorData as McpError,
@@ -74,7 +72,7 @@ impl OraMcp {
     /// Duplicates are REJECTED: an error is returned if the name already exists, or if
     /// another connection already targets the same user/host/port/service — call
     /// `connections_list` first and reuse existing connections via `connect`.
-    /// The password is stored locally in plaintext in the config file.
+    /// The password is stored locally in an obfuscated `.connections` file (ORAMCP2 + chmod 600).
     /// If the database is unreachable the connection is still saved — report the
     /// `connect_error` to the user and suggest retrying `connect` later.
     #[tool(description = "Register and save a new database connection (user/password/dsn), then connect to it. Use when the user provides a connection string like hr/hr@host:1521/service. Duplicates are rejected: same name, or same user/host/port/service under another name, both error out — call connections_list first and reuse via `connect`.")]
@@ -329,8 +327,9 @@ impl OraMcp {
         let password = def.effective_password(&args.connection_name).ok_or_else(|| {
             McpError::invalid_params(
                 format!(
-                    "no password for connection `{}`: set `password` or ORA_MCP_PASSWORD_{}",
+                    "no password for connection `{}`: set `password`, ORA_MCP_PASSWORD_{}, or SQLCL_MCP_PASSWORD_{}",
                     args.connection_name,
+                    env_suffix(&args.connection_name),
                     env_suffix(&args.connection_name)
                 ),
                 None,
@@ -435,8 +434,8 @@ impl OraMcp {
     /// Execute a write statement: DDL (CREATE/ALTER/DROP), DML (INSERT/UPDATE/DELETE/MERGE)
     /// or an anonymous PLSQL block (BEGIN...END;). Successful DML and PLSQL blocks are
     /// committed automatically. For stored program units (procedure/function/package/
-    /// trigger/view) compiler errors from USER_ERRORS are reported. DBMS_OUTPUT is not
-    /// captured.
+    /// trigger/view) compiler errors from USER_ERRORS are reported. Set `capture_output: true`
+    /// to capture `DBMS_OUTPUT` lines.
     #[tool(description = "Execute DDL, DML, or an anonymous PLSQL block against the connected database (auto-committed when no explicit transaction is active; compiler errors reported). Set `capture_output: true` to read DBMS_OUTPUT lines.")]
     async fn execute_sql(
         &self,
@@ -721,14 +720,18 @@ impl OraMcp {
         Ok(text_result(info))
     }
 
-    /// Get the DDL of a table, view, procedure, function or sequence
-    /// (via DBMS_METADATA.GET_DDL).
-    #[tool(description = "Get the CREATE DDL statement of a table, view, procedure, function or sequence.")]
+    /// Get the CREATE DDL of any supported object type in `OBJECT_TYPES`
+    /// (via DBMS_METADATA.GET_DDL; accepts both `PACKAGE BODY` and `PACKAGE_BODY`).
+    #[tool(description = "Get the CREATE DDL statement of a schema object (TABLE, VIEW, PROCEDURE, FUNCTION, SEQUENCE, PACKAGE, PACKAGE BODY, TRIGGER, INDEX, TYPE, SYNONYM, MATERIALIZED VIEW; also accepts PACKAGE_BODY / MATERIALIZED_VIEW).")]
     async fn get_ddl(
         &self,
         Parameters(args): Parameters<GetDdlArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let object_type = args.object_type.to_ascii_uppercase();
+        let object_type = args
+            .object_type
+            .trim()
+            .to_ascii_uppercase()
+            .replace('_', " ");
         if !OBJECT_TYPES.contains(&object_type.as_str()) {
             return Err(McpError::invalid_params(
                 format!("object_type must be one of {OBJECT_TYPES:?}"),
@@ -774,6 +777,12 @@ impl OraMcp {
                 .await
                 .map_err(DbError::into_mcp)?
         } else {
+            if self.state.is_read_only() {
+                return Err(McpError::invalid_params(
+                    "server is running in READ-ONLY mode (--read-only / ORA_MCP_READ_ONLY); `EXPLAIN PLAN` writes to PLAN_TABLE — use `sql_id` (DISPLAY_CURSOR) instead",
+                    None,
+                ));
+            }
             let Some(sql) = args.sql.as_deref() else {
                 return Err(McpError::invalid_params(
                     "provide either `sql` (EXPLAIN PLAN) or `sql_id` (DISPLAY_CURSOR)",

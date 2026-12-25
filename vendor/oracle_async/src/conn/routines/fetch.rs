@@ -3,6 +3,7 @@
 //! （真机 11g 实测），故本循环必须与 exec 同构（16/6/7/21/8/4/9 全量处理），
 //! 且 describe 到来时更新列集。
 
+use bytes::Buf;
 use std::sync::Arc;
 use async_trait::async_trait;
 use log::{debug, error, trace};
@@ -62,11 +63,7 @@ impl Routine<FetchResponse> for FetchRoutine {
         let mut bit_vector: Vec<bool> = Vec::new();
         let mut described: Option<Arc<Vec<ColumnMeta>>> = None;
         let mut columns = self.columns.clone();
-        let mut last_row = if self.last_row.is_empty() {
-            vec![crate::queryable::OracleValue::Null; columns.len()]
-        } else {
-            self.last_row.clone()
-        };
+        let mut last_row = std::mem::take(&mut self.last_row);
         let mut cell_buf = Vec::new();
 
         loop {
@@ -76,13 +73,15 @@ impl Routine<FetchResponse> for FetchRoutine {
                 16 => {
                     // describe：exec 未内联返回列时在首个 fetch 到来
                     let new_cols = Arc::new(super::row_common::read_describe(conn).await?);
-                    debug!(
-                        "Fetch describe: {} columns: {:?}",
-                        new_cols.len(),
-                        new_cols.iter().map(|c| &c.name).collect::<Vec<_>>()
-                    );
+                    if log::log_enabled!(log::Level::Debug) {
+                        debug!(
+                            "Fetch describe: {} columns: {:?}",
+                            new_cols.len(),
+                            new_cols.iter().map(|c| &c.name).collect::<Vec<_>>()
+                        );
+                    }
                     bit_vector = vec![true; new_cols.len()];
-                    last_row = vec![crate::queryable::OracleValue::Null; new_cols.len()];
+                    last_row.clear();
                     described = Some(new_cols.clone());
                     columns = new_cols;
                 }
@@ -93,11 +92,15 @@ impl Routine<FetchResponse> for FetchRoutine {
                     bit_vector = super::row_common::read_bitvector(conn, columns.len()).await?;
                 }
                 7 => {
+                    let prev_row = rows
+                        .last()
+                        .map(Row::values)
+                        .or_else(|| (!last_row.is_empty()).then_some(last_row.as_slice()));
                     let row = super::row_common::read_row(
                         conn,
                         &columns,
                         &bit_vector,
-                        &mut last_row,
+                        prev_row,
                         &mut cell_buf,
                     )
                     .await?;
@@ -112,18 +115,20 @@ impl Routine<FetchResponse> for FetchRoutine {
                     let _ = conn.read_ci(2).await?;
                     let kv_count = conn.read_ci(2).await? as usize;
                     for _ in 0..kv_count {
-                        let _ = conn.read_dlc().await?;
-                        let _ = conn.read_dlc().await?;
+                        conn.skip_dlc().await?;
+                        conn.skip_dlc().await?;
                         let _ = conn.read_ci(4).await?;
                     }
                     if conn.ttc_version >= 4 {
                         let qid_len = conn.read_ci(4).await? as usize;
                         if qid_len > 0 {
                             conn.ensure_in_buffer(qid_len).await?;
-                            let mut r = crate::io::TtcReader::new(&mut conn.in_buffer);
-                            let _ = r.get_bytes(qid_len)?;
+                            conn.in_buffer.advance(qid_len);
                         }
                     }
+                }
+                15 => {
+                    super::row_common::read_warning(conn).await?;
                 }
                 4 => {
                     // Summary
@@ -161,6 +166,14 @@ impl Routine<FetchResponse> for FetchRoutine {
                     trace!("Skipping fetch response message code: {other}");
                 }
             }
+        }
+
+        if has_more_rows {
+            if let Some(last) = rows.last() {
+                last_row = last.values().to_vec();
+            }
+        } else {
+            last_row.clear();
         }
 
         Ok(FetchResponse {

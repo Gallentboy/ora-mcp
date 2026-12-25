@@ -4,6 +4,7 @@
 //! exeOp=0x8021 下服务器会把 describe+行数据推迟到首个 [3,5,0] fetch 包
 //! 返回（真机 11g 实测），fetch 循环不认 Msg 16 即字节错位。
 
+use bytes::Buf;
 use std::sync::Arc;
 use log::{trace, warn};
 use crate::conn::Conn;
@@ -124,67 +125,121 @@ pub fn detect_stmt_type(sql: &str) -> StmtType {
     }
 }
 
-/// 判断一段 SQL 是否属于 PL/SQL 结构（其末尾分号不可剥除）
-pub fn is_plsql_text(sql: &str) -> bool {
-    let mut words = sql
-        .lines()
-        .map(|l| {
-            let line = l.trim();
-            if let Some(idx) = line.find("--") {
-                &line[..idx]
-            } else {
-                line
-            }
-        })
-        .flat_map(|l| l.split_whitespace());
+/// 跳过前导空白、`--` 行注释、`/* ... */` 块注释以及 PL/SQL `<<label>>` 标签。
+pub fn skip_leading_sql_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("<<") {
+            let Some((_, tail)) = rest.split_once(">>") else {
+                break;
+            };
+            s = tail;
+        } else {
+            break;
+        }
+    }
+    s
+}
 
-    let first = match words.next() {
-        Some(w) => w.to_ascii_uppercase(),
-        None => return false,
+/// 迭代跳过空白、注释与 `<<label>>` 的前缀词（零堆分配）。
+fn sql_words(mut rem: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        rem = skip_leading_sql_trivia(rem);
+        if rem.is_empty() {
+            return None;
+        }
+        let bytes = rem.as_bytes();
+        let mut end = rem.len();
+        for (i, ch) in rem.char_indices() {
+            if ch.is_whitespace()
+                || (ch == '/' && bytes.get(i + 1) == Some(&b'*'))
+                || (ch == '-' && bytes.get(i + 1) == Some(&b'-'))
+            {
+                end = i;
+                break;
+            }
+        }
+        let word = &rem[..end];
+        rem = &rem[end..];
+        Some(word)
+    })
+}
+
+/// 判断一段 SQL 是否属于 PL/SQL 结构（其末尾分号不可剥除；零堆分配，跳过注释与 `<<label>>`）。
+pub fn is_plsql_text(sql: &str) -> bool {
+    let mut words = sql_words(sql);
+    let Some(first) = words.next() else {
+        return false;
     };
 
-    if first == "DECLARE" || first == "BEGIN" {
+    if first.eq_ignore_ascii_case("DECLARE") || first.eq_ignore_ascii_case("BEGIN") {
         return true;
     }
 
-    if first == "CREATE" {
-        let mut second = words.next().map(|w| w.to_ascii_uppercase());
-        if second.as_deref() == Some("OR") {
-            let _ = words.next(); // "REPLACE"
-            second = words.next().map(|w| w.to_ascii_uppercase());
-        } else if second.as_deref() == Some("EDITIONABLE") || second.as_deref() == Some("NONEDITIONABLE") {
-            let next_word = words.next().map(|w| w.to_ascii_uppercase());
-            if next_word.as_deref() == Some("OR") {
-                let _ = words.next(); // "REPLACE"
-                second = words.next().map(|w| w.to_ascii_uppercase());
+    if first.eq_ignore_ascii_case("CREATE") {
+        let Some(mut second) = words.next() else {
+            return false;
+        };
+        let mut had_or_replace = false;
+        if second.eq_ignore_ascii_case("OR") {
+            if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("REPLACE")) {
+                return false;
+            }
+            let Some(next) = words.next() else {
+                return false;
+            };
+            had_or_replace = true;
+            second = next;
+        }
+        if second.eq_ignore_ascii_case("EDITIONABLE")
+            || second.eq_ignore_ascii_case("NONEDITIONABLE")
+        {
+            let Some(next) = words.next() else {
+                return false;
+            };
+            if !had_or_replace && next.eq_ignore_ascii_case("OR") {
+                if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("REPLACE")) {
+                    return false;
+                }
+                let Some(after) = words.next() else {
+                    return false;
+                };
+                second = after;
             } else {
-                second = next_word;
+                second = next;
             }
         }
 
-        if let Some(sec) = second {
-            return matches!(
-                sec.as_str(),
-                "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE"
-            );
-        }
+        return second.eq_ignore_ascii_case("PROCEDURE")
+            || second.eq_ignore_ascii_case("FUNCTION")
+            || second.eq_ignore_ascii_case("PACKAGE")
+            || second.eq_ignore_ascii_case("TRIGGER")
+            || second.eq_ignore_ascii_case("TYPE");
     }
 
     false
 }
 
-/// 规范化发往服务端的 SQL 文本：
-/// 1. 若末尾带客户端特有的独立行 `/`（如存储过程结束符），剥除它（Oracle 服务端不认 `/`）
+/// 规范化发往服务端的 SQL 文本（零堆分配）：
+/// 1. 若末尾带客户端特有的独立行 `/`（如存储过程结束符），剥除它（不会误删 `/* ... */`）
 /// 2. 若是非 PL/SQL 语句且末尾带 `;`，剥除末尾分号（防止 ORA-00911 字符无效）
-pub fn sanitize_sql_for_wire(sql: &str) -> String {
+pub fn sanitize_sql_for_wire(sql: &str) -> &str {
     let mut s = sql.trim();
-    if s.ends_with('/') {
-        s = s[..s.len() - 1].trim();
+    if s == "/" {
+        s = "";
+    } else if let Some(idx) = s.rfind('\n')
+        && s[idx + 1..].trim() == "/"
+    {
+        s = s[..idx].trim();
     }
     if !is_plsql_text(s) && s.ends_with(';') {
         s = s[..s.len() - 1].trim();
     }
-    s.to_string()
+    s
 }
 
 /// Msg 15：服务端 Warning（go-ora NewWarningObject）
@@ -197,7 +252,7 @@ pub async fn read_warning(conn: &mut Conn) -> Result<()> {
             warn!(
                 "Oracle warning ORA-{:05}: {}",
                 ret_code,
-                String::from_utf8_lossy(&msg)
+                charset::decode(&msg, conn.server_charset as u32)
             );
         }
     }
@@ -244,7 +299,13 @@ pub async fn read_describe(conn: &mut Conn) -> Result<Vec<ColumnMeta>> {
     let (_prefix_len, _max_row_size, col_count) = {
         let mut reader = TtcReader::new(&mut conn.in_buffer);
         let prefix_len = reader.get_byte()? as usize;
-        let _ = reader.get_bytes(prefix_len)?;
+        if reader.remaining() < prefix_len {
+            return Err(Error::Decode(format!(
+                "unexpected EOF: need {prefix_len} bytes, have {}",
+                reader.remaining()
+            )));
+        }
+        reader.buf.advance(prefix_len);
         let max_row_size = reader.get_int(4, true, true)?;
         let col_count = reader.get_int(4, true, true)? as usize;
         if col_count > 0 {
@@ -259,19 +320,17 @@ pub async fn read_describe(conn: &mut Conn) -> Result<Vec<ColumnMeta>> {
     }
 
     // 尾段：一个 DLC + TTC>=3 两个 int(4) + TTC>=4 两个 int(4) + TTC>=5 一个 DLC
-    conn.ensure_in_buffer(2).await?;
-    let mut r = TtcReader::new(&mut conn.in_buffer);
-    let _ = r.get_dlc()?;
+    conn.skip_dlc().await?;
     if conn.ttc_version >= 3 {
-        let _ = r.get_int64(4, true, true)?;
-        let _ = r.get_int64(4, true, true)?;
+        let _ = conn.read_ci(4).await?;
+        let _ = conn.read_ci(4).await?;
     }
     if conn.ttc_version >= 4 {
-        let _ = r.get_int64(4, true, true)?;
-        let _ = r.get_int64(4, true, true)?;
+        let _ = conn.read_ci(4).await?;
+        let _ = conn.read_ci(4).await?;
     }
     if conn.ttc_version >= 5 {
-        let _ = r.get_dlc()?;
+        conn.skip_dlc().await?;
     }
     Ok(columns)
 }
@@ -348,14 +407,16 @@ pub async fn read_column_meta(conn: &mut Conn) -> Result<ColumnMeta> {
 /// Msg 6：行块头（go-ora resultSet.load）
 pub async fn read_row_header(conn: &mut Conn, column_count: usize) -> Result<Vec<bool>> {
     conn.ensure_in_buffer(2).await?;
-    let mut r = TtcReader::new(&mut conn.in_buffer);
-    let _ = r.get_byte()?;
-    let _col_count = r.get_int(2, true, true)?;
-    let _ = r.get_int(4, true, true)?;
-    let _ = r.get_int(4, true, true)?;
-    let _ = r.get_int(2, true, true)?;
-    let bv = r.get_dlc()?;
-    let _ = r.get_dlc()?;
+    let bv = {
+        let mut r = TtcReader::new(&mut conn.in_buffer);
+        let _ = r.get_byte()?;
+        let _col_count = r.get_int(2, true, true)?;
+        let _ = r.get_int(4, true, true)?;
+        let _ = r.get_int(4, true, true)?;
+        let _ = r.get_int(2, true, true)?;
+        r.get_dlc()?
+    };
+    conn.skip_dlc().await?;
     match bv {
         Some(bytes) if !bytes.is_empty() => {
             Ok((0..column_count)
@@ -485,11 +546,11 @@ async fn read_lob_inline(
         } else {
             OracleValue::Null
         };
-        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        conn.skip_clr().await?; // 定位符（临时 LOB 由服务端回收）
         v
     } else {
         let content = conn.read_clr().await?;
-        let _ = conn.read_clr_into(cell_buf).await?; // 定位符（临时 LOB 由服务端回收）
+        conn.skip_clr().await?; // 定位符（临时 LOB 由服务端回收）
         match content {
             Some(b) => OracleValue::Binary(b),
             None => OracleValue::Null,
@@ -499,21 +560,24 @@ async fn read_lob_inline(
 }
 
 /// 读一行（Msg 7 体）：按位图逐列分派（LOB 列走内联形态，其余 CLR）；
-/// 位图为 false 的列复用 last_row 中的历史值（Oracle 传输去重 RLE 压缩特性）。
+/// 位图为 false 的列复用 prev_row 中的历史值（Oracle 传输去重 RLE 压缩特性）。
 /// 位图缺省视为全存在。调用方传入复用缓冲 `cell_buf` 避免逐行堆分配。
 pub async fn read_row(
     conn: &mut Conn,
     columns: &Arc<Vec<ColumnMeta>>,
     bit_vector: &[bool],
-    last_row: &mut [OracleValue],
+    prev_row: Option<&[OracleValue]>,
     cell_buf: &mut Vec<u8>,
 ) -> Result<crate::queryable::Row> {
     let mut row_values = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
         let present = bit_vector.get(i).copied().unwrap_or(true);
         if !present {
-            // 列被服务端重复值去重（RLE 压缩）：复用上一行的值！
-            let val = last_row.get(i).cloned().unwrap_or(OracleValue::Null);
+            // 列被服务端重复值去重（RLE 压缩）：仅在此分支克隆上一行对应列的值
+            let val = prev_row
+                .and_then(|prev| prev.get(i))
+                .cloned()
+                .unwrap_or(OracleValue::Null);
             row_values.push(val);
             continue;
         }
@@ -542,9 +606,6 @@ pub async fn read_row(
         ) {
             let _ = conn.read_ci(4).await?;
             let _ = conn.read_ci(4).await?;
-        }
-        if i < last_row.len() {
-            last_row[i] = val.clone();
         }
         row_values.push(val);
     }
@@ -656,5 +717,34 @@ mod tests {
                 "mismatch for sql: {sql:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_plsql_text_and_sanitize_handle_comments_and_labels() {
+        assert!(is_plsql_text("/* c */ BEGIN NULL; END;"));
+        assert!(is_plsql_text("<<lbl>> BEGIN NULL; END;"));
+        assert!(is_plsql_text("CREATE OR REPLACE EDITIONABLE PROCEDURE p IS BEGIN NULL; END;"));
+        assert!(!is_plsql_text("CREATE OR REPLACE EDITIONABLE OR REPLACE PROCEDURE p IS"));
+        assert!(!is_plsql_text("CREATE OR FOO PROCEDURE p IS BEGIN NULL; END;"));
+        assert_eq!(
+            sanitize_sql_for_wire("<<lbl>> BEGIN NULL; END;"),
+            "<<lbl>> BEGIN NULL; END;"
+        );
+        assert_eq!(
+            sanitize_sql_for_wire("/* c */ BEGIN NULL; END;"),
+            "/* c */ BEGIN NULL; END;"
+        );
+        assert_eq!(
+            sanitize_sql_for_wire("SELECT 1 FROM dual;"),
+            "SELECT 1 FROM dual"
+        );
+        assert_eq!(
+            sanitize_sql_for_wire("SELECT 1 FROM dual /* note */"),
+            "SELECT 1 FROM dual /* note */"
+        );
+        assert_eq!(
+            sanitize_sql_for_wire("BEGIN NULL; END;\n/"),
+            "BEGIN NULL; END;"
+        );
     }
 }

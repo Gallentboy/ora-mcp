@@ -56,12 +56,12 @@ pub async fn read_summary(conn: &mut Conn) -> Result<Summary> {
     let _call_number = conn.get_byte().await?;
     let _pad1 = conn.read_ci(2).await?;
     let _success_iter = conn.read_ci(4).await?;
-    let _ = conn.read_dlc().await?; // unused DLC
+    conn.skip_dlc().await?; // unused DLC
 
     if conn.ttc_version < 7 {
-        let _ = conn.read_dlc().await?;
-        let _ = conn.read_dlc().await?;
-        let _ = conn.read_dlc().await?;
+        conn.skip_dlc().await?;
+        conn.skip_dlc().await?;
+        conn.skip_dlc().await?;
     }
 
     trace!(

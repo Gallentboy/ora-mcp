@@ -102,11 +102,14 @@ impl<'a> QueryResult<'a> {
                     self.cursor_id,
                     self.columns.clone(),
                     self.prefetch_count,
-                    self.last_row.clone(),
+                    std::mem::take(&mut self.last_row),
                 );
                 let resp = routine.call(self.conn).await?;
 
                 self.has_more_rows = resp.has_more_rows;
+                if !resp.has_more_rows {
+                    self.cursor_id = 0;
+                }
                 self.last_row = resp.last_row;
                 // exec 未内联返回列时，首个 fetch 才带 describe——更新列集供后续分批复用
                 if let Some(cols) = resp.columns {

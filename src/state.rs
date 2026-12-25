@@ -1,7 +1,7 @@
 //! 服务器共享状态：连接簿 + 当前会话。
 //!
 //! - 连接簿：`std::sync::RwLock`（临界区内无 await）；add_connection 运行时可写
-//! - 会话：tokio RwLock，单活跃会话语义（connect 切换数据源）
+//! - 会话：tokio RwLock 多会话（`BTreeMap<String, Session>` + 活跃指针）
 //! - Db 是 deadpool 池的廉价 Clone 包装：并发工具调用各借各的连接
 
 use std::collections::BTreeMap;

@@ -10,7 +10,6 @@ use std::str::FromStr;
 /// INTERVAL YEAR TO MONTH（go-ora ConvertIntervalYM_DTY）
 ///
 /// 前 4 字节 = 年数 + 0x80000000，第 5 字节 = 月数 + 60。
-#[inline]
 pub fn decode_interval_ym(val: &[u8]) -> Option<String> {
     if val.len() < 5 {
         return None;
@@ -28,7 +27,6 @@ pub fn decode_interval_ym(val: &[u8]) -> Option<String> {
 ///
 /// 前 4 字节 = 天数 + 0x80000000；第 4..7 字节 = 时/分/秒 各 +60；
 /// 后 4 字节 = 纳秒 + 0x80000000（输出时换算为微秒，与 go-ora 同）。
-#[inline]
 pub fn decode_interval_ds(val: &[u8]) -> Option<String> {
     if val.len() < 11 {
         return None;

@@ -10,7 +10,7 @@
 //!   tracing-subscriber 的默认 tracing-log 特性自动完成，无需手动 LogTracer
 //! - stdout 始终留给 MCP JSON-RPC（clippy print_stdout = deny 强制）
 //!
-//! 已知边界：tracing-appender 只滚动不清理，旧文件需自行删除；
+//! 已知边界：按天滚动并保留最近 7 个文件（`max_log_files(7)`）；
 //! panic=abort 下后台线程缓冲中的最后几条可能丢失（日志量极小，影响可忽略）。
 
 use std::sync::OnceLock;

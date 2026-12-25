@@ -114,11 +114,23 @@ impl FromValue for bool {
         match val {
             OracleValue::Boolean(b) => Ok(b),
             OracleValue::Int(i) => Ok(i != 0),
-            OracleValue::Text(s) => match s.to_uppercase().as_str() {
-                "TRUE" | "1" | "Y" | "YES" => Ok(true),
-                "FALSE" | "0" | "N" | "NO" => Ok(false),
-                _ => Err(Error::FromValue(format!("cannot parse bool from '{s}'"))),
-            },
+            OracleValue::Text(s) => {
+                if s.eq_ignore_ascii_case("TRUE")
+                    || s == "1"
+                    || s.eq_ignore_ascii_case("Y")
+                    || s.eq_ignore_ascii_case("YES")
+                {
+                    Ok(true)
+                } else if s.eq_ignore_ascii_case("FALSE")
+                    || s == "0"
+                    || s.eq_ignore_ascii_case("N")
+                    || s.eq_ignore_ascii_case("NO")
+                {
+                    Ok(false)
+                } else {
+                    Err(Error::FromValue(format!("cannot parse bool from '{s}'")))
+                }
+            }
             other => Err(Error::FromValue(format!("cannot convert {other:?} to bool"))),
         }
     }

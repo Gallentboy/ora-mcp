@@ -549,8 +549,11 @@ impl Db {
         filter: &str,
         owner: Option<&str>,
     ) -> Result<QueryResult, DbError> {
+        let owner_upper = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
         let mut sql = String::with_capacity(160 + types.len() * 20);
-        if owner.is_some() {
+        if owner_upper.is_some() {
             sql.push_str(
                 "SELECT object_name, object_type, status FROM all_objects WHERE owner = :1 AND object_type IN (",
             );
@@ -567,10 +570,10 @@ impl Db {
             sql.push_str(t);
             sql.push('\'');
         }
-        let params = if let Some(o) = owner {
+        let params = if let Some(o) = owner_upper {
             sql.push_str(") AND object_name LIKE :2 ORDER BY object_type, object_name");
             vec![
-                ora_async::BindParam::input(ora_async::BindValue::Text(o.trim().to_ascii_uppercase())),
+                ora_async::BindParam::input(ora_async::BindValue::Text(o)),
                 ora_async::BindParam::input(ora_async::BindValue::Text(filter.to_string())),
             ]
         } else {
@@ -707,20 +710,24 @@ impl Db {
             "MATERIALIZED VIEW" => "MATERIALIZED_VIEW",
             other => other,
         };
-        let (sql, params) = match owner {
+        let obj_upper = object_name.trim().to_ascii_uppercase();
+        let owner_upper = owner
+            .map(|o| o.trim().to_ascii_uppercase())
+            .filter(|o| !o.is_empty());
+        let (sql, params) = match owner_upper {
             Some(o) => (
                 "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) AS ddl FROM dual".to_string(),
                 vec![
                     BindParam::input(BindValue::Text(ddl_type.to_string())),
-                    BindParam::input(BindValue::Text(object_name.to_string())),
-                    BindParam::input(BindValue::Text(o.to_string())),
+                    BindParam::input(BindValue::Text(obj_upper)),
+                    BindParam::input(BindValue::Text(o)),
                 ],
             ),
             None => (
                 "SELECT DBMS_METADATA.GET_DDL(:1, :2) AS ddl FROM dual".to_string(),
                 vec![
                     BindParam::input(BindValue::Text(ddl_type.to_string())),
-                    BindParam::input(BindValue::Text(object_name.to_string())),
+                    BindParam::input(BindValue::Text(obj_upper)),
                 ],
             ),
         };
@@ -1586,7 +1593,7 @@ pub(crate) fn is_readonly_stmt(sql: &str) -> bool {
     w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
 }
 
-/// 跳过前导空白、`--` 行注释、`/* ... */` 块注释及 `(`，返回首个关键词切片（零分配）。
+/// 跳过前导空白、`--` 行注释、`/* ... */` 块注释、`<<label>>` 及 `(`，返回首个关键词切片（零分配）。
 /// 同时在紧邻关键词的 `/*` 或 `--` 处截断，兼容 `SELECT/*+ HINT */1`。
 fn first_word(sql: &str) -> &str {
     let mut s = sql;
@@ -1596,6 +1603,11 @@ fn first_word(sql: &str) -> &str {
             s = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
         } else if let Some(rest) = s.strip_prefix("/*") {
             s = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("<<") {
+            let Some((_, tail)) = rest.split_once(">>") else {
+                break;
+            };
+            s = tail;
         } else if let Some(rest) = s.strip_prefix('(') {
             s = rest;
         } else {
@@ -1619,6 +1631,44 @@ fn first_word(sql: &str) -> &str {
     &s[..end]
 }
 
+/// 迭代跳过空白、注释与 `<<label>>` 的 SQL 词切片（零分配）。
+fn sql_header_words(mut rem: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        loop {
+            rem = rem.trim_start();
+            if let Some(rest) = rem.strip_prefix("--") {
+                rem = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+            } else if let Some(rest) = rem.strip_prefix("/*") {
+                rem = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+            } else if let Some(rest) = rem.strip_prefix("<<") {
+                let Some((_, tail)) = rest.split_once(">>") else {
+                    break;
+                };
+                rem = tail;
+            } else {
+                break;
+            }
+        }
+        if rem.is_empty() {
+            return None;
+        }
+        let bytes = rem.as_bytes();
+        let mut end = rem.len();
+        for (i, ch) in rem.char_indices() {
+            if ch.is_whitespace()
+                || (ch == '/' && bytes.get(i + 1) == Some(&b'*'))
+                || (ch == '-' && bytes.get(i + 1) == Some(&b'-'))
+            {
+                end = i;
+                break;
+            }
+        }
+        let word = &rem[..end];
+        rem = &rem[end..];
+        Some(word)
+    })
+}
+
 /// 提取正在 CREATE/ALTER 的存储程序单元名称（全大写、无 schema 前缀）。
 /// 仅针对 PROCEDURE, FUNCTION, PACKAGE, TRIGGER, VIEW, TYPE。
 fn extract_program_unit_name(sql: &str) -> Option<String> {
@@ -1626,42 +1676,51 @@ fn extract_program_unit_name(sql: &str) -> Option<String> {
     if !head.eq_ignore_ascii_case("CREATE") && !head.eq_ignore_ascii_case("ALTER") {
         return None;
     }
-    let mut words = sql
-        .lines()
-        .map(|l| {
-            let line = l.trim();
-            if let Some(idx) = line.find("--") {
-                &line[..idx]
-            } else {
-                line
-            }
-        })
-        .flat_map(|l| l.split_whitespace());
+    let mut words = sql_header_words(sql);
 
     let first = words.next()?;
     if !first.eq_ignore_ascii_case("CREATE") && !first.eq_ignore_ascii_case("ALTER") {
         return None;
     }
 
-    let mut target_name = None;
-    while let Some(w) = words.next() {
-        if w.eq_ignore_ascii_case("PROCEDURE")
-            || w.eq_ignore_ascii_case("FUNCTION")
-            || w.eq_ignore_ascii_case("PACKAGE")
-            || w.eq_ignore_ascii_case("TRIGGER")
-            || w.eq_ignore_ascii_case("VIEW")
-            || w.eq_ignore_ascii_case("TYPE")
-        {
-            let mut next = words.next()?;
-            if next.eq_ignore_ascii_case("BODY") {
-                next = words.next()?;
+    let mut kw = words.next()?;
+    let mut had_or_replace = false;
+    let mut had_edition = false;
+    loop {
+        if !had_or_replace && kw.eq_ignore_ascii_case("OR") {
+            if !words.next()?.eq_ignore_ascii_case("REPLACE") {
+                return None;
             }
-            target_name = Some(next);
+            had_or_replace = true;
+            kw = words.next()?;
+        } else if !had_edition
+            && (kw.eq_ignore_ascii_case("EDITIONABLE")
+                || kw.eq_ignore_ascii_case("NONEDITIONABLE"))
+        {
+            had_edition = true;
+            kw = words.next()?;
+        } else {
             break;
         }
     }
 
-    let raw = target_name?;
+    let target_name = if kw.eq_ignore_ascii_case("PROCEDURE")
+        || kw.eq_ignore_ascii_case("FUNCTION")
+        || kw.eq_ignore_ascii_case("PACKAGE")
+        || kw.eq_ignore_ascii_case("TRIGGER")
+        || kw.eq_ignore_ascii_case("VIEW")
+        || kw.eq_ignore_ascii_case("TYPE")
+    {
+        let mut next = words.next()?;
+        if next.eq_ignore_ascii_case("BODY") {
+            next = words.next()?;
+        }
+        next
+    } else {
+        return None;
+    };
+
+    let raw = target_name;
     let name_part = raw.split('(').next()?.trim();
     let unqual = if let Some((_, n)) = name_part.rsplit_once('.') {
         n
@@ -2155,6 +2214,27 @@ mod tests {
                 OracleValue::Text("ignored".into()),
                 OracleValue::Int(1),
             ]),
+            None
+        );
+    }
+
+    #[test]
+    fn header_parsing_handles_labels_and_block_comments() {
+        assert!(first_word("<<lbl>> BEGIN NULL; END;").eq_ignore_ascii_case("BEGIN"));
+        assert_eq!(
+            extract_program_unit_name("/* header */ CREATE OR REPLACE PROCEDURE my_proc IS BEGIN NULL; END;"),
+            Some("MY_PROC".to_string())
+        );
+        assert_eq!(
+            extract_program_unit_name("/* header */ CREATE OR REPLACE PACKAGE BODY hr.my_pkg IS END;"),
+            Some("MY_PKG".to_string())
+        );
+        assert_eq!(
+            extract_program_unit_name("CREATE TABLE t (id INT, type VARCHAR2(20))"),
+            None
+        );
+        assert_eq!(
+            extract_program_unit_name("ALTER TABLE t ADD (type VARCHAR2(20))"),
             None
         );
     }

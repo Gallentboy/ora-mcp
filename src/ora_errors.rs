@@ -71,7 +71,7 @@ fn format_error_text(code: i32, text: &OracleErrorText, args: &[String]) -> Stri
 /// 数据源的机器翻译把 Oracle 原文的 `%s` 写成了字面 "string"
 ///（6274 条，如 ORA-00001 `违反了唯一约束 (string.string)`）；而服务器的
 /// arguments 数组恰好按占位符出现顺序传回实参——按洞逐个填入即可还原
-/// 真实消息（如 `(AP_FAP.TAP_PK)`）。洞多于实参时剩余洞保留 "string" 原样
+/// 真实消息（如 `(AP_FAP.TAP_PK)`）。洞多于实参时剩余洞显示 `<未知>`
 ///（说明服务器没传全）；实参多于洞时剩余实参由调用方追加，不丢信息。
 fn write_substituted_placeholders<'a>(
     out: &mut String,
@@ -159,8 +159,9 @@ pub(crate) fn sniff(msg: &str) -> String {
         if let Ok(code) = code_str[..digit_len].parse::<i32>()
             && let Some(text) = oracle_error_text(code)
         {
-            if msg.contains("No message file") {
-                return format_error_text(code, &text, &[]);
+            if msg.contains("No message file") || msg.contains("not found;") {
+                let args = extract_error_arguments(msg);
+                return format_error_text(code, &text, &args);
             }
             let mut out = msg.to_string();
             out.push_str("\n中文：");
@@ -389,5 +390,7 @@ mod tests {
         assert!(s.contains("中文："));
         let s2 = sniff("ORA-00904: No message file");
         assert!(s2.starts_with("ORA-00904："));
+        let s3 = sniff("ORA-00932: Message 932 not found; arguments: [\"CHAR\", \"NUMBER\"]");
+        assert!(s3.contains("应为 CHAR，却得到 NUMBER"), "got: {s3}");
     }
 }

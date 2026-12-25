@@ -1,3 +1,4 @@
+use bytes::Buf;
 use std::sync::Arc;
 use async_trait::async_trait;
 use log::{debug, error, trace};
@@ -132,7 +133,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         // Parse length & flag——规范化后按服务器字符集编码（自动去除普通 DDL/DML 末尾的 ;
         // 与存储过程末尾的 /，防止 ORA-00911: 无效字符）
         let sql_for_wire = row_common::sanitize_sql_for_wire(self.sql);
-        let sql_bytes = crate::proto::charset::encode(&sql_for_wire, conn.server_charset as u32);
+        let sql_bytes = crate::proto::charset::encode(sql_for_wire, conn.server_charset as u32);
         writer.put_uint(sql_bytes.len() as u64, 4, true, true);
         writer.put_byte(1);
 
@@ -238,7 +239,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
         let mut output_values: Vec<crate::queryable::OracleValue> =
             vec![crate::queryable::OracleValue::Null; self.params.len()];
 
-        let (cursor_id, rows_affected);
+        let (mut cursor_id, rows_affected);
         loop {
             let msg = conn.get_byte().await?;
             trace!("Exec response MsgCode: {}", msg);
@@ -247,9 +248,11 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     // 列描述（共享解析件；row_common 内为 ParameterInfo.load 移植）
                     columns = super::row_common::read_describe(conn).await?;
                     cols_arc = None;
-                    debug!("Describe returned {} columns: {:?}", columns.len(), columns.iter().map(|c| &c.name).collect::<Vec<_>>());
+                    if log::log_enabled!(log::Level::Debug) {
+                        debug!("Describe returned {} columns: {:?}", columns.len(), columns.iter().map(|c| &c.name).collect::<Vec<_>>());
+                    }
                     bit_vector = vec![true; columns.len()];
-                    last_row = vec![crate::queryable::OracleValue::Null; columns.len()];
+                    last_row.clear();
                 }
                 21 => {
                     // BitVector (indicating which columns are present in current row)
@@ -285,11 +288,12 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     }
                     // Row data row arrival
                     let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                    let prev_row = rows.last().map(Row::values);
                     let row = super::row_common::read_row(
                         conn,
                         shared_cols,
                         &bit_vector,
-                        &mut last_row,
+                        prev_row,
                         &mut cell_buf,
                     )
                     .await?;
@@ -316,8 +320,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         let qid_len = conn.read_ci(4).await? as usize;
                         if qid_len > 0 {
                             conn.ensure_in_buffer(qid_len).await?;
-                            let mut r = TtcReader::new(&mut conn.in_buffer);
-                            let _ = r.get_bytes(qid_len)?; // queryID（弃）
+                            conn.in_buffer.advance(qid_len); // queryID（弃）
                         }
                     }
                 }
@@ -354,15 +357,13 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     // 绑定方向（v2 case 11 = ResultSet.load 头 + 每列方向字节）：
                     // 跳 1 + i2 列数低段 + i4 列数高段（×0x100 组合，v2 原式）
                     // + i4 行数 + i2 UAC + DLC + DLC
-                    conn.ensure_in_buffer(1).await?;
-                    let mut r = TtcReader::new(&mut conn.in_buffer);
-                    let _ = r.get_byte()?;
-                    let n1 = r.get_int(2, true, true)? as i64;
-                    let n2 = r.get_int(4, true, true)? as i64;
-                    let _ = r.get_int(4, true, true)?;
-                    let _ = r.get_int(2, true, true)?;
-                    let _ = r.get_dlc()?;
-                    let _ = r.get_dlc()?;
+                    let _ = conn.get_byte().await?;
+                    let n1 = conn.read_ci(2).await?;
+                    let n2 = conn.read_ci(4).await?;
+                    let _ = conn.read_ci(4).await?;
+                    let _ = conn.read_ci(2).await?;
+                    conn.skip_dlc().await?;
+                    conn.skip_dlc().await?;
                     let col_count = (n1 + n2 * 0x100) as usize;
                     for _ in 0..col_count {
                         conn.ensure_in_buffer(1).await?;
@@ -524,6 +525,7 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
             // 第二轮响应：行数据（LOB 已是 LONG 形态的内联 CLR）直至 Summary
             cols_arc = None;
             rows.clear();
+            last_row.clear();
             has_more_rows = true;
             loop {
                 let msg = conn.get_byte().await?;
@@ -537,11 +539,12 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                     }
                     7 => {
                         let shared_cols = cols_arc.get_or_insert_with(|| Arc::new(columns.clone()));
+                        let prev_row = rows.last().map(Row::values);
                         let row = super::row_common::read_row(
                             conn,
                             shared_cols,
                             &bit_vector,
-                            &mut last_row,
+                            prev_row,
                             &mut cell_buf,
                         )
                         .await?;
@@ -563,21 +566,31 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                             let qid_len = conn.read_ci(4).await? as usize;
                             if qid_len > 0 {
                                 conn.ensure_in_buffer(qid_len).await?;
-                                let mut r = TtcReader::new(&mut conn.in_buffer);
-                                let _ = r.get_bytes(qid_len)?;
+                                conn.in_buffer.advance(qid_len);
                             }
                         }
+                    }
+                    15 => {
+                        row_common::read_warning(conn).await?;
+                    }
+                    19 => {
+                        conn.reset_read_buffer();
+                        let mut w = TtcWriter::new();
+                        w.put_bytes(&[19]);
+                        conn.send_writer(w).await?;
+                        continue;
                     }
                     4 => {
                         let s = super::summary::read_summary(conn).await?;
                         if s.ret_code == 1403 {
                             has_more_rows = false;
                             conn.close_cursor(s.cursor_id).await?;
+                            cursor_id = 0;
                         } else if s.ret_code != 0 {
-                            let msg_str = String::from_utf8_lossy(
+                            let msg_str = crate::proto::charset::decode(
                                 &s.error_message.unwrap_or_default(),
-                            )
-                            .to_string();
+                                conn.server_charset as u32,
+                            );
                             return Err(Error::Server(OracleError {
                                 code: s.ret_code,
                                 message: msg_str,
@@ -594,6 +607,14 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                 }
             }
             debug!("LOB prefetch complete: {} row(s)", rows.len());
+        }
+
+        if has_more_rows {
+            if let Some(last) = rows.last() {
+                last_row = last.values().to_vec();
+            }
+        } else {
+            last_row.clear();
         }
 
         Ok(ExecResponse {

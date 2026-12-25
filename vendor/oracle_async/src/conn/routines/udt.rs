@@ -104,7 +104,7 @@ pub async fn read_udt_value(
     attrs: &[UdtAttribute],
 ) -> Result<OracleValue> {
     // DLC(toid)
-    let _toid = conn.read_dlc().await?;
+    conn.skip_dlc().await?;
     // 3 个零字节
     conn.ensure_in_buffer(3).await?;
     {
