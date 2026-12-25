@@ -21,6 +21,7 @@ impl TtcWriter {
         }
     }
 
+    #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             buf: BytesMut::with_capacity(capacity),
@@ -151,10 +152,12 @@ impl TtcWriter {
         self.put_int(num as i64, 4, true, true);
     }
 
+    #[inline]
     pub fn put_key_val_string(&mut self, key: &str, val: &str, num: u8) {
         self.put_key_val(key.as_bytes(), val.as_bytes(), num);
     }
 
+    #[inline]
     pub fn freeze(self) -> BytesMut {
         self.buf
     }

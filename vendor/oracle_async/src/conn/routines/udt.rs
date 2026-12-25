@@ -87,21 +87,19 @@ pub async fn load_attributes(
     while let Some(row) = rs.next_row().await? {
         let name = row.values().first().map(|v| v.to_string()).unwrap_or_default();
         let type_name = row.values().get(1).map(|v| v.to_string()).unwrap_or_default();
-        let length = row
-            .values()
-            .get(2)
-            .map(|v| v.to_string().parse::<usize>().unwrap_or(0))
-            .unwrap_or(0);
-        let precision = row
-            .values()
-            .get(3)
-            .map(|v| v.to_string().parse::<i32>().unwrap_or(0))
-            .unwrap_or(0);
-        let scale = row
-            .values()
-            .get(4)
-            .map(|v| v.to_string().parse::<i32>().unwrap_or(0))
-            .unwrap_or(0);
+        fn val_to_i64(v: &OracleValue) -> i64 {
+            use rust_decimal::prelude::ToPrimitive as _;
+            match v {
+                OracleValue::Int(i) => *i,
+                OracleValue::Number(d) => d.to_i64().unwrap_or(0),
+                OracleValue::Float(f) => *f as i64,
+                OracleValue::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            }
+        }
+        let length = row.values().get(2).map(val_to_i64).unwrap_or(0).max(0) as usize;
+        let precision = row.values().get(3).map(val_to_i64).unwrap_or(0) as i32;
+        let scale = row.values().get(4).map(val_to_i64).unwrap_or(0) as i32;
         attrs.push(UdtAttribute {
             name,
             type_name,

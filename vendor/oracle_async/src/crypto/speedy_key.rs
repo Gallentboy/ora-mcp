@@ -9,7 +9,8 @@ type HmacSha512 = Hmac<Sha512>;
 /// For subsequent rounds (2..=turns), computes HMAC-SHA512(key=password, msg=prev_hash)
 /// and XORs into the accumulator.
 pub fn generate_speedy_key(message: &[u8], key: &[u8], turns: usize) -> [u8; 64] {
-    let mut mac = HmacSha512::new_from_slice(key).expect("HMAC supports any key length");
+    let base_mac = HmacSha512::new_from_slice(key).expect("HMAC supports any key length");
+    let mut mac = base_mac.clone();
     mac.update(message);
     mac.update(&[0, 0, 0, 1]);
     let first_hash = mac.finalize().into_bytes();
@@ -20,7 +21,7 @@ pub fn generate_speedy_key(message: &[u8], key: &[u8], turns: usize) -> [u8; 64]
     let mut temp_hash = result;
 
     for _ in 2..=turns {
-        let mut mac = HmacSha512::new_from_slice(key).expect("HMAC supports any key length");
+        let mut mac = base_mac.clone();
         mac.update(&temp_hash);
         let current = mac.finalize().into_bytes();
         temp_hash.copy_from_slice(&current[..]);

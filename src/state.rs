@@ -293,6 +293,14 @@ impl AppState {
         })
     }
 
+    /// 按名称获取已打开会话的廉价 `Db` 克隆及是否为当前活跃会话。
+    pub async fn session_db_by_name(&self, name: &str) -> Option<(Db, bool)> {
+        let guard = self.sessions.read().await;
+        let session = guard.sessions.get(name)?;
+        let is_active = guard.active.as_deref() == Some(name);
+        Some((session.db.clone(), is_active))
+    }
+
     /// 建立会话并设为活跃（仅替换同名旧池，其余已打开会话保持存活）。
     pub async fn set_session(&self, name: &str, db: Db, banner: String) {
         let old = {

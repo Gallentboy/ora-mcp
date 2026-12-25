@@ -375,33 +375,26 @@ impl OraMcp {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // 尝试获取当前活跃会话
-        let session = self.state.session().await.ok();
-
-        if let Some(session) = &session
-            && (requested_name.is_none() || requested_name == Some(session.name()))
-        {
-            let pool_stats = session.db().pool_stats();
-            let user_name = session.db().session_info().await.map(|i| i.username).unwrap_or_default();
-            let server_stats = session.db().server_stats(&user_name).await;
-
-            return Ok(text_result(json!({
-                "connection_name": session.name(),
-                "is_active_session": true,
-                "pool": pool_stats,
-                "server_sessions": server_stats,
-            })));
-        }
-
-        // 如果没有活跃会话，或者请求了非活跃的已存连接
         if let Some(name) = requested_name {
+            if let Some((db, is_active)) = self.state.session_db_by_name(name).await {
+                let pool_stats = db.pool_stats();
+                let user_name = db.session_info().await.map(|i| i.username).unwrap_or_default();
+                let server_stats = db.server_stats(&user_name).await;
+
+                return Ok(text_result(json!({
+                    "connection_name": name,
+                    "is_active_session": is_active,
+                    "pool": pool_stats,
+                    "server_sessions": server_stats,
+                })));
+            }
             if let Some((_, def)) = self.state.get_connection(name) {
                 return Ok(text_result(json!({
                     "connection_name": name,
                     "is_active_session": false,
                     "dsn": def.dsn,
                     "user": def.user,
-                    "note": "Connection is registered in config but not currently active. Call `connect` first to inspect pool metrics.",
+                    "note": "Connection is registered in config but not currently open. Call `connect` first to inspect pool metrics.",
                 })));
             } else {
                 return Err(McpError::invalid_params(
@@ -411,7 +404,23 @@ impl OraMcp {
             }
         }
 
-        Err(DbError::NotConnected.into_mcp())
+        // 未指定连接名：查询当前活跃会话
+        let session = self.state.session().await.map_err(DbError::into_mcp)?;
+        let pool_stats = session.db().pool_stats();
+        let user_name = session
+            .db()
+            .session_info()
+            .await
+            .map(|i| i.username)
+            .unwrap_or_default();
+        let server_stats = session.db().server_stats(&user_name).await;
+
+        Ok(text_result(json!({
+            "connection_name": session.name(),
+            "is_active_session": true,
+            "pool": pool_stats,
+            "server_sessions": server_stats,
+        })))
     }
 
     // ------------------------------------------------------------------
@@ -919,7 +928,7 @@ impl OraMcp {
     }
 }
 
-#[tool_handler(name = "ora-mcp", version = "1.1.0")]
+#[tool_handler(name = "ora-mcp", version = "1.1.1")]
 impl rmcp::ServerHandler for OraMcp {}
 
 // ----------------------------------------------------------------------

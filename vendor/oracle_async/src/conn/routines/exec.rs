@@ -385,6 +385,9 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         trace!("Cursor exhausted (ORA-01403 normal EOF)");
                         has_more_rows = false;
                     } else if s.ret_code != 0 {
+                        if s.cursor_id != 0 {
+                            let _ = conn.close_cursor(s.cursor_id).await;
+                        }
                         let msg_str =
                             crate::proto::charset::decode(&s.error_message.unwrap_or_default(), conn.server_charset as u32);
                         error!("SQL execution failed with ORA-{:05}: {}", s.ret_code, msg_str);
@@ -582,7 +585,14 @@ impl<'a> Routine<ExecResponse> for ExecRoutine<'a> {
                         let s = super::summary::read_summary(conn).await?;
                         if s.ret_code == 1403 {
                             has_more_rows = false;
-                            conn.close_cursor(s.cursor_id).await?;
+                            let cid = if s.cursor_id != 0 {
+                                s.cursor_id
+                            } else {
+                                cursor_id
+                            };
+                            if cid != 0 {
+                                conn.close_cursor(cid).await?;
+                            }
                             cursor_id = 0;
                         } else if s.ret_code != 0 {
                             if cursor_id != 0 {

@@ -322,7 +322,8 @@ fn encode_mantissa_into(
     let prepend_zero = exp % 2 == 0;
     let mantissa_len = m.len() + usize::from(prepend_zero);
     let mut size = 1 + mantissa_len.div_ceil(2);
-    if negative && mantissa_len < 21 {
+    let append_neg_term = negative && size < 21;
+    if append_neg_term {
         size += 1;
     }
     if size > out.len() {
@@ -331,7 +332,7 @@ fn encode_mantissa_into(
 
     let header_exp = {
         if exp < 0 {
-            exp -= 1;
+            exp = exp.checked_sub(1)?;
         }
         (exp / 2) + 1
     };
@@ -368,7 +369,7 @@ fn encode_mantissa_into(
         i += 2;
     }
 
-    if negative && mantissa_len < 21 {
+    if append_neg_term {
         out[pos] = 0x66;
         pos += 1;
     }
@@ -381,7 +382,7 @@ fn encode_mantissa_into(
 /// 法口径：值 = 0.<mantissa> × 10^(exp+1)），negative 为符号。
 /// 算法：去尾零 → 指数为偶数时左补一个 '0' 使长度成偶数 → 每两位合成一个
 /// base-100 位（负数取 100-b 补数）→ 首字节写指数（正 = exp/2+1|0x80、
-/// 负 = ^(exp/2+1+64)）→ 负数且位数 <21 时尾部补 0x66 终止标记。
+/// 负 = ^(exp/2+1+64)）→ 负数且编码长度 <21 字节时尾部补 0x66 终止标记。
 fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
     let mut buf = [0u8; 22];
     if let Some(len) = encode_mantissa_into(mantissa.as_bytes(), exp, negative, &mut buf) {
@@ -397,14 +398,15 @@ fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
     let prepend_zero = exp % 2 == 0;
     let mantissa_len = m.len() + usize::from(prepend_zero);
     let mut size = 1 + mantissa_len.div_ceil(2);
-    if negative && mantissa_len < 21 {
+    let append_neg_term = negative && size < 21;
+    if append_neg_term {
         size += 1;
     }
     let mut data = Vec::with_capacity(size);
 
     let header_exp = {
         if exp < 0 {
-            exp -= 1;
+            exp = exp.saturating_sub(1);
         }
         (exp / 2) + 1
     };
@@ -438,7 +440,7 @@ fn encode_mantissa(mantissa: &str, mut exp: i32, negative: bool) -> Vec<u8> {
         i += 2;
     }
 
-    if negative && mantissa_len < 21 {
+    if append_neg_term {
         data.push(0x66);
     }
     data
@@ -564,6 +566,11 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
         }
         let (trimmed_digits, adj_exp) = strip_leading_zeros(slice, exp, val)?;
         exp = adj_exp;
+        if !trimmed_digits.iter().all(|&b| b == b'0') && !(-130..=125).contains(&exp) {
+            return Err(Error::Decode(format!(
+                "exponent out of Oracle NUMBER range (-130..=125): {val}"
+            )));
+        }
         let mut out = [0u8; 22];
         if let Some(n) = encode_mantissa_into(trimmed_digits, exp, negative, &mut out) {
             return Ok(out[..n].to_vec());
@@ -586,6 +593,11 @@ pub fn encode_decimal_str_to_number(val: &str) -> Result<Vec<u8>> {
         }
         let (trimmed_digits, adj_exp) = strip_leading_zeros(&mantissa, exp, val)?;
         exp = adj_exp;
+        if !trimmed_digits.iter().all(|&b| b == b'0') && !(-130..=125).contains(&exp) {
+            return Err(Error::Decode(format!(
+                "exponent out of Oracle NUMBER range (-130..=125): {val}"
+            )));
+        }
         let trimmed_vec = trimmed_digits.to_vec();
         (b"", Some(trimmed_vec))
     };
@@ -806,5 +818,16 @@ mod encode_tests {
             "0.5"
         );
         assert!(encode_decimal_str_to_number("12.5e2147483647").is_err());
+        assert!(encode_decimal_str_to_number("1e-2147483648").is_err());
+        assert!(encode_decimal_str_to_number("1e200").is_err());
+        // Negative 21..38-digit NUMBER must include 0x66 terminator so trailing digits survive decode.
+        let neg21 = "-123456789012345678901";
+        let neg21_bytes = encode_decimal_str_to_number(neg21).unwrap();
+        assert_eq!(neg21_bytes.last(), Some(&0x66), "bytes: {neg21_bytes:?}");
+        assert_eq!(decode_number(&neg21_bytes).unwrap(), neg21);
+        let neg28 = "-1234567890123456789012345678";
+        let neg28_bytes = encode_decimal_str_to_number(neg28).unwrap();
+        assert_eq!(neg28_bytes.last(), Some(&0x66), "bytes: {neg28_bytes:?}");
+        assert_eq!(decode_number(&neg28_bytes).unwrap(), neg28);
     }
 }

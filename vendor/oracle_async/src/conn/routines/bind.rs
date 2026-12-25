@@ -298,12 +298,16 @@ pub fn count_bind_placeholders(sql: &str) -> usize {
                 // 排除 := 赋值与 :: 转义
                 let prev = if i > 0 { bytes[i - 1] } else { 0 };
                 let next = bytes.get(i + 1).copied().unwrap_or(0);
-                if next != b'=' && prev != b':' && (next.is_ascii_alphanumeric() || next == b'_') {
+                if next != b'='
+                    && prev != b':'
+                    && (next.is_ascii_alphanumeric() || matches!(next, b'_' | b'$' | b'#'))
+                {
                     count += 1;
                     // 跳过标识符主体
                     let mut j = i + 1;
                     while j < bytes.len()
-                        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || matches!(bytes[j], b'_' | b'$' | b'#'))
                     {
                         j += 1;
                     }
